@@ -272,13 +272,21 @@ func TestRenderInlineCodeLine(t *testing.T) {
 func TestPrivateKeyedLiterals(t *testing.T) {
 	t.Parallel()
 	dir := fixture(t)
-	source := "package sample\nconst kindC Kind = 2\nvar Names = map[Kind]string{kindC: \"c\", KindB: \"b\"}\n"
+	source := "package sample\nconst kindC Kind = 2\nvar Names = map[Kind]string{kindC: \"c\", KindB: \"b\"}\n" +
+		"var Flags = map[bool]string{true: \"yes\", false: \"no\"}\n" +
+		"const hidden = 0\ntype Box struct{ Public, hidden int }\n" +
+		"var Boxed = Box{Public: 1, hidden: 2}\nvar Nested = map[bool][]*Box{true: {{Public: 3, hidden: 4}}}\nvar Ref = []any{&map[bool]int{false: 1}}\n"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(source), 0o600))
 	docs, err := loadPackage(dir)
 	require.NoError(t, err)
-	out, err := render([]byte("<!-- go:doc Names DefaultConfig -->\n<!-- /go:doc -->"), docs)
+	out, err := render([]byte("<!-- go:doc Names Flags Boxed Nested Ref DefaultConfig -->\n<!-- /go:doc -->"), docs)
 	require.NoError(t, err)
 	require.Contains(t, string(out), "map[Kind]string{kindC: \"c\", KindB: \"b\"}")
+	require.Contains(t, string(out), "map[bool]string{true: \"yes\", false: \"no\"}")
+	require.Contains(t, string(out), "map[bool][]*Box{true: {{Public: 3}}}")
+	require.Contains(t, string(out), "Box{Public: 1}")
+	require.Contains(t, string(out), "[]any{&map[bool]int{false: 1}}")
+	require.NotContains(t, string(out), "hidden: ")
 	require.NotContains(t, string(out), "secret")
 }
 

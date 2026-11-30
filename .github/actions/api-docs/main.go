@@ -142,7 +142,7 @@ func loadPackage(dir string) (packageDocs, error) {
 	fset := token.NewFileSet()
 	names := slices.Concat(info.GoFiles, info.CgoFiles, info.TestGoFiles, info.XTestGoFiles)
 	files := make([]*ast.File, 0, len(names))
-	var tests []*ast.File
+	var tests, sources []*ast.File
 	// Built before go/doc filters the AST, so comments of removed unexported nodes stay unreachable.
 	commentMap := ast.CommentMap{}
 	for _, name := range names {
@@ -155,9 +155,10 @@ func loadPackage(dir string) (packageDocs, error) {
 			tests = append(tests, file)
 			continue
 		}
+		sources = append(sources, file)
 		maps.Copy(commentMap, ast.NewCommentMap(fset, file, file.Comments))
 	}
-	privateKeyed := privateKeyedLiterals(files)
+	shielded := shieldEntryKeys(sources)
 	examples := doc.Examples(tests...)
 	pkg, err := doc.NewFromFiles(fset, files, info.ImportPath)
 	if err != nil {
@@ -179,10 +180,12 @@ func loadPackage(dir string) (packageDocs, error) {
 		// Value literals retain source expressions without go/doc's "filtered fields" placeholder.
 		ast.Inspect(value.Decl, func(n ast.Node) bool {
 			if lit, ok := n.(*ast.CompositeLit); ok {
-				if elts, keyed := privateKeyed[lit]; keyed {
-					lit.Elts = elts
-				}
 				lit.Incomplete = false
+			}
+			if pair, ok := n.(*ast.KeyValueExpr); ok {
+				if key, ok := shielded[pair.Key]; ok {
+					pair.Key = key
+				}
 			}
 			return true
 		})
@@ -247,51 +250,85 @@ func loadPackage(dir string) (packageDocs, error) {
 	return packageDocs{symbols: symbols, fset: fset, required: required}, nil
 }
 
-// privateKeyedLiterals snapshots the elements of literals keyed by a package-level unexported name.
+// shieldEntryKeys wraps the unexported keys of map and array literals in parentheses and returns wrapper to key.
 // go/doc drops every element keyed by an unexported identifier, but only struct fields are private;
-// a map or array entry keyed by a private constant is part of the value.
-func privateKeyedLiterals(files []*ast.File) map[*ast.CompositeLit][]ast.Expr {
-	private := map[string]bool{}
+// a map or array entry keyed by a private or predeclared constant such as true is part of the value.
+func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
+	typeDecls := map[string]ast.Expr{}
 	for _, file := range files {
 		for _, decl := range file.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if decl.Recv == nil {
-					private[decl.Name.Name] = true
-				}
-			case *ast.GenDecl:
+			if decl, ok := decl.(*ast.GenDecl); ok {
 				for _, spec := range decl.Specs {
-					switch spec := spec.(type) {
-					case *ast.ValueSpec:
-						for _, name := range spec.Names {
-							private[name.Name] = true
-						}
-					case *ast.TypeSpec:
-						private[spec.Name.Name] = true
+					if spec, ok := spec.(*ast.TypeSpec); ok {
+						typeDecls[spec.Name.Name] = spec.Type
 					}
 				}
 			}
 		}
 	}
-	literals := map[*ast.CompositeLit][]ast.Expr{}
+	// collection resolves a literal type to its map or array type; nil means a struct or unknown type.
+	collection := func(typ ast.Expr) ast.Expr {
+		for range len(typeDecls) + 1 { // bounded, so a cyclic type declaration cannot loop forever
+			switch t := typ.(type) {
+			case *ast.StarExpr:
+				typ = t.X
+			case *ast.ParenExpr:
+				typ = t.X
+			case *ast.IndexExpr:
+				typ = t.X
+			case *ast.IndexListExpr:
+				typ = t.X
+			case *ast.Ident:
+				typ = typeDecls[t.Name]
+			case *ast.MapType, *ast.ArrayType:
+				return t
+			case *ast.SelectorExpr:
+				return t // another package's struct cannot be keyed by this package's identifiers
+			default:
+				return nil
+			}
+		}
+		return nil
+	}
+	shielded := map[ast.Expr]ast.Expr{}
+	var visit func(lit *ast.CompositeLit, typ ast.Expr)
+	visit = func(lit *ast.CompositeLit, typ ast.Expr) {
+		if lit.Type != nil {
+			typ = lit.Type
+		}
+		typ = collection(typ)
+		var keyType, elemType ast.Expr
+		switch t := typ.(type) {
+		case *ast.MapType:
+			keyType, elemType = t.Key, t.Value
+		case *ast.ArrayType:
+			elemType = t.Elt
+		}
+		for _, elt := range lit.Elts {
+			if pair, ok := elt.(*ast.KeyValueExpr); ok {
+				if key, ok := pair.Key.(*ast.Ident); ok && typ != nil && !ast.IsExported(key.Name) {
+					pair.Key = &ast.ParenExpr{Lparen: key.Pos(), X: key, Rparen: key.End()}
+					shielded[pair.Key] = key
+				}
+				if key, ok := pair.Key.(*ast.CompositeLit); ok {
+					visit(key, keyType)
+				}
+				elt = pair.Value
+			}
+			if value, ok := elt.(*ast.CompositeLit); ok {
+				visit(value, elemType)
+			}
+		}
+	}
 	for _, file := range files {
 		ast.Inspect(file, func(n ast.Node) bool {
-			lit, ok := n.(*ast.CompositeLit)
-			if !ok {
-				return true
-			}
-			for _, elt := range lit.Elts {
-				if pair, isPair := elt.(*ast.KeyValueExpr); isPair {
-					if key, isIdent := pair.Key.(*ast.Ident); isIdent && !ast.IsExported(key.Name) && private[key.Name] {
-						literals[lit] = slices.Clone(lit.Elts)
-						break
-					}
-				}
+			if lit, ok := n.(*ast.CompositeLit); ok {
+				visit(lit, nil) // descending further is harmless: a shielded key is no longer an identifier
 			}
 			return true
 		})
 	}
-	return literals
+	return shielded
 }
 
 // innerComments returns the comments go/doc's filtered declaration still reaches, minus its doc comment.
