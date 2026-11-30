@@ -91,7 +91,12 @@ func generate(dir, output string) error {
 
 // writeAtomic replaces path via a sibling temp file so an interrupted write never truncates the page.
 func writeAtomic(path string, data []byte) error {
-	info, err := os.Stat(path) //nolint:gosec // The maintainer explicitly selects this existing output path.
+	// Write through a symlinked page so the shared target is updated instead of the link replaced.
+	path, err := filepath.EvalSymlinks(path)
+	var info os.FileInfo
+	if err == nil {
+		info, err = os.Stat(path) //nolint:gosec // The maintainer explicitly selects this existing output path.
+	}
 	if err != nil {
 		return fmt.Errorf("stat: %w", err)
 	}
@@ -152,6 +157,7 @@ func loadPackage(dir string) (packageDocs, error) {
 		}
 		maps.Copy(commentMap, ast.NewCommentMap(fset, file, file.Comments))
 	}
+	privateKeyed := privateKeyedLiterals(files)
 	examples := doc.Examples(tests...)
 	pkg, err := doc.NewFromFiles(fset, files, info.ImportPath)
 	if err != nil {
@@ -173,6 +179,9 @@ func loadPackage(dir string) (packageDocs, error) {
 		// Value literals retain source expressions without go/doc's "filtered fields" placeholder.
 		ast.Inspect(value.Decl, func(n ast.Node) bool {
 			if lit, ok := n.(*ast.CompositeLit); ok {
+				if elts, keyed := privateKeyed[lit]; keyed {
+					lit.Elts = elts
+				}
 				lit.Incomplete = false
 			}
 			return true
@@ -236,6 +245,53 @@ func loadPackage(dir string) (packageDocs, error) {
 		symbols[name] = symbol
 	}
 	return packageDocs{symbols: symbols, fset: fset, required: required}, nil
+}
+
+// privateKeyedLiterals snapshots the elements of literals keyed by a package-level unexported name.
+// go/doc drops every element keyed by an unexported identifier, but only struct fields are private;
+// a map or array entry keyed by a private constant is part of the value.
+func privateKeyedLiterals(files []*ast.File) map[*ast.CompositeLit][]ast.Expr {
+	private := map[string]bool{}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			switch decl := decl.(type) {
+			case *ast.FuncDecl:
+				if decl.Recv == nil {
+					private[decl.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range decl.Specs {
+					switch spec := spec.(type) {
+					case *ast.ValueSpec:
+						for _, name := range spec.Names {
+							private[name.Name] = true
+						}
+					case *ast.TypeSpec:
+						private[spec.Name.Name] = true
+					}
+				}
+			}
+		}
+	}
+	literals := map[*ast.CompositeLit][]ast.Expr{}
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			lit, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			for _, elt := range lit.Elts {
+				if pair, isPair := elt.(*ast.KeyValueExpr); isPair {
+					if key, isIdent := pair.Key.(*ast.Ident); isIdent && !ast.IsExported(key.Name) && private[key.Name] {
+						literals[lit] = slices.Clone(lit.Elts)
+						break
+					}
+				}
+			}
+			return true
+		})
+	}
+	return literals
 }
 
 // innerComments returns the comments go/doc's filtered declaration still reaches, minus its doc comment.
@@ -379,22 +435,23 @@ func render(markdown []byte, docs packageDocs) ([]byte, error) {
 	selected := map[ast.Node]bool{}
 	for index, line := range strings.SplitAfter(string(markdown), "\n") {
 		content := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-		match := fencePattern.FindStringSubmatch(content)
-		if match != nil && fence == "" && match[1][0] == '`' && strings.Contains(match[2], "`") {
-			match = nil // CommonMark: a backtick fence's info string cannot contain a backtick.
-		}
-		if match != nil {
-			if fence == "" {
-				fence = match[1]
-			} else if match[1][0] == fence[0] && len(match[1]) >= len(fence) && strings.TrimSpace(match[2]) == "" {
-				fence = ""
+		// A block's old body is regenerated, so a damaged fence inside it must not hide the closing marker.
+		if names == nil {
+			match := fencePattern.FindStringSubmatch(content)
+			if match != nil && fence == "" && match[1][0] == '`' && strings.Contains(match[2], "`") {
+				match = nil // CommonMark: a backtick fence's info string cannot contain a backtick.
 			}
-		}
-		if fence != "" || match != nil || codeIndented(content) {
-			if names == nil {
+			if match != nil {
+				if fence == "" {
+					fence = match[1]
+				} else if match[1][0] == fence[0] && len(match[1]) >= len(fence) && strings.TrimSpace(match[2]) == "" {
+					fence = ""
+				}
+			}
+			if fence != "" || match != nil || codeIndented(content) {
 				fmt.Fprint(&result, line)
+				continue
 			}
-			continue
 		}
 		content = strings.TrimSpace(content)
 		if rest, opener := strings.CutPrefix(content, "<!-- go:doc "); opener && strings.HasSuffix(rest, " -->") {
@@ -422,15 +479,16 @@ func render(markdown []byte, docs packageDocs) ([]byte, error) {
 			blocks++
 			continue
 		}
+		if names != nil {
+			continue
+		}
 		if content == "<!-- go:doc-all -->" {
 			checkAll = true
 		} else if nearMarker.MatchString(content) {
 			// A misspelled marker would otherwise read as prose and leave its block stale.
 			return nil, fmt.Errorf("%w at line %d", errMalformedBlocks, index+1)
 		}
-		if names == nil {
-			fmt.Fprint(&result, line)
-		}
+		fmt.Fprint(&result, line)
 	}
 	if names != nil {
 		return nil, fmt.Errorf("%w: missing closing marker", errMalformedBlocks)

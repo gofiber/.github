@@ -197,6 +197,11 @@ func TestWriteAtomicErrors(t *testing.T) {
 	})
 	t.Run("readonly directory", func(t *testing.T) {
 		t.Parallel()
+		if runtime.GOOS == "linux" {
+			// Even root cannot create files in /proc, so this holds on root runners too.
+			require.ErrorContains(t, writeAtomic("/proc/version", []byte("new")), "create temp file:")
+			return
+		}
 		if runtime.GOOS == "windows" || os.Getuid() == 0 {
 			t.Skip("requires Unix directory permissions")
 		}
@@ -228,9 +233,12 @@ func TestSelfContainedSelectors(t *testing.T) {
 		"func Example() { _ = []string{index: \"a\"} }":                                                         false,
 		"func Example() { _ = map[bool]int{true: 1} }\nvar _ = []int{1}\nconst key = 0\nvar _ = [1]int{key: 1}": true,
 	} {
-		file, err := parser.ParseFile(token.NewFileSet(), "example_test.go", "package sample_test\n"+source+"\n", 0)
-		require.NoError(t, err)
-		require.Equal(t, want, selfContained(file), source)
+		t.Run(source, func(t *testing.T) {
+			t.Parallel()
+			file, err := parser.ParseFile(token.NewFileSet(), "example_test.go", "package sample_test\n"+source+"\n", 0)
+			require.NoError(t, err)
+			require.Equal(t, want, selfContained(file))
+		})
 	}
 }
 
@@ -258,4 +266,48 @@ func TestRenderInlineCodeLine(t *testing.T) {
 	out, err := render([]byte("```inline``` is prose, not a fence\n<!-- go:doc Config -->\nold\n<!-- /go:doc -->\n"), docs)
 	require.NoError(t, err)
 	require.NotContains(t, string(out), "old")
+}
+
+// TestPrivateKeyedLiterals keeps map and array entries keyed by private constants, but not private struct fields.
+func TestPrivateKeyedLiterals(t *testing.T) {
+	t.Parallel()
+	dir := fixture(t)
+	source := "package sample\nconst kindC Kind = 2\nvar Names = map[Kind]string{kindC: \"c\", KindB: \"b\"}\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(source), 0o600))
+	docs, err := loadPackage(dir)
+	require.NoError(t, err)
+	out, err := render([]byte("<!-- go:doc Names DefaultConfig -->\n<!-- /go:doc -->"), docs)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "map[Kind]string{kindC: \"c\", KindB: \"b\"}")
+	require.NotContains(t, string(out), "secret")
+}
+
+// TestRenderDamagedBlock regenerates a block whose old body has an unclosed fence.
+func TestRenderDamagedBlock(t *testing.T) {
+	t.Parallel()
+	docs, err := loadPackage(fixture(t))
+	require.NoError(t, err)
+	out, err := render([]byte("<!-- go:doc Double -->\n```go\n// stale\n<!-- /go:doc -->\n"), docs)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "func Double(n int) int")
+	require.NotContains(t, string(out), "stale")
+}
+
+// TestWriteAtomicSymlink updates a symlinked page's target and keeps the link.
+func TestWriteAtomicSymlink(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	target := filepath.Join(dir, "shared.md")
+	link := filepath.Join(dir, "docs.md")
+	require.NoError(t, os.WriteFile(target, []byte("original"), 0o600))
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	require.NoError(t, writeAtomic(link, []byte("new")))
+	resolved, err := os.Readlink(link)
+	require.NoError(t, err)
+	require.Equal(t, target, resolved)
+	content, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(content))
 }
