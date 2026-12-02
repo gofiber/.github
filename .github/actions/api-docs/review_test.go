@@ -275,18 +275,25 @@ func TestPrivateKeyedLiterals(t *testing.T) {
 	source := "package sample\nconst kindC Kind = 2\nvar Names = map[Kind]string{kindC: \"c\", KindB: \"b\"}\n" +
 		"var Flags = map[bool]string{true: \"yes\", false: \"no\"}\n" +
 		"const hidden = 0\ntype Box struct{ Public, hidden int }\n" +
-		"var Boxed = Box{Public: 1, hidden: 2}\nvar Nested = map[bool][]*Box{true: {{Public: 3, hidden: 4}}}\nvar Ref = []any{&map[bool]int{false: 1}}\n"
+		"var Boxed = Box{Public: 1, hidden: 2}\nvar Nested = map[bool][]*Box{true: {{Public: 3, hidden: 4}}}\nvar Ref = []any{&map[bool]int{false: 1}}\n" +
+		"type Lookup[T any] map[int]T\nvar Looked = Lookup[int]{hidden: 5}\n" +
+		"type Rows[T any] []T\ntype Pad int\nvar Rowed = Rows[map[int]int]{{hidden: 6}}\n" +
+		"type Outer[U any] Rows[U]\nvar Outed = Outer[map[int]int]{{hidden: 7}}\n"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(source), 0o600))
 	docs, err := loadPackage(dir)
 	require.NoError(t, err)
-	out, err := render([]byte("<!-- go:doc Names Flags Boxed Nested Ref DefaultConfig -->\n<!-- /go:doc -->"), docs)
+	out, err := render([]byte("<!-- go:doc Names Flags Boxed Nested Ref Looked Rowed Outed DefaultConfig -->\n<!-- /go:doc -->"), docs)
 	require.NoError(t, err)
 	require.Contains(t, string(out), "map[Kind]string{kindC: \"c\", KindB: \"b\"}")
 	require.Contains(t, string(out), "map[bool]string{true: \"yes\", false: \"no\"}")
 	require.Contains(t, string(out), "map[bool][]*Box{true: {{Public: 3}}}")
 	require.Contains(t, string(out), "Box{Public: 1}")
 	require.Contains(t, string(out), "[]any{&map[bool]int{false: 1}}")
-	require.NotContains(t, string(out), "hidden: ")
+	require.Contains(t, string(out), "Lookup[int]{hidden: 5}")
+	require.Contains(t, string(out), "Rows[map[int]int]{{hidden: 6}}")
+	require.Contains(t, string(out), "Outer[map[int]int]{{hidden: 7}}")
+	require.NotContains(t, string(out), "hidden: 2")
+	require.NotContains(t, string(out), "hidden: 4")
 	require.NotContains(t, string(out), "secret")
 }
 

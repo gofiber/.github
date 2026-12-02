@@ -250,53 +250,91 @@ func loadPackage(dir string) (packageDocs, error) {
 	return packageDocs{symbols: symbols, fset: fset, required: required}, nil
 }
 
+// typeScope binds a generic type's parameters to the arguments it was instantiated with.
+type typeScope map[string]boundType
+
+// boundType is a type argument and the scope it was written in.
+type boundType struct {
+	typ ast.Expr
+	env typeScope
+}
+
 // shieldEntryKeys wraps the unexported keys of map and array literals in parentheses and returns wrapper to key.
 // go/doc drops every element keyed by an unexported identifier, but only struct fields are private;
 // a map or array entry keyed by a private or predeclared constant such as true is part of the value.
 func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
-	typeDecls := map[string]ast.Expr{}
+	typeDecls := map[string]*ast.TypeSpec{}
 	for _, file := range files {
 		for _, decl := range file.Decls {
 			if decl, ok := decl.(*ast.GenDecl); ok {
 				for _, spec := range decl.Specs {
 					if spec, ok := spec.(*ast.TypeSpec); ok {
-						typeDecls[spec.Name.Name] = spec.Type
+						typeDecls[spec.Name.Name] = spec
 					}
 				}
 			}
 		}
 	}
-	// collection resolves a literal type to its map or array type; nil means a struct or unknown type.
-	collection := func(typ ast.Expr) ast.Expr {
-		for range len(typeDecls) + 1 { // bounded, so a cyclic type declaration cannot loop forever
+	// collection resolves a literal type to its map or array type, with the type arguments bound in it;
+	// nil means a struct or unknown type.
+	collection := func(typ ast.Expr, env typeScope) (ast.Expr, typeScope) {
+		seen := map[*ast.TypeSpec]bool{} // a cyclic type declaration cannot loop forever
+		for {
+			var args []ast.Expr
 			switch t := typ.(type) {
 			case *ast.StarExpr:
 				typ = t.X
+				continue
 			case *ast.ParenExpr:
 				typ = t.X
+				continue
 			case *ast.IndexExpr:
-				typ = t.X
+				typ, args = t.X, []ast.Expr{t.Index}
 			case *ast.IndexListExpr:
-				typ = t.X
-			case *ast.Ident:
-				typ = typeDecls[t.Name]
+				typ, args = t.X, t.Indices
 			case *ast.MapType, *ast.ArrayType:
-				return t
+				return t, env
 			case *ast.SelectorExpr:
-				return t // another package's struct cannot be keyed by this package's identifiers
-			default:
-				return nil
+				return t, env // another package's struct cannot be keyed by this package's identifiers
 			}
+			name, ok := typ.(*ast.Ident)
+			if !ok {
+				if args != nil {
+					continue
+				}
+				return nil, nil
+			}
+			if bound, ok := env[name.Name]; ok && args == nil {
+				typ, env = bound.typ, bound.env
+				continue
+			}
+			spec := typeDecls[name.Name]
+			if spec == nil || seen[spec] {
+				return nil, nil
+			}
+			seen[spec] = true
+			inner := typeScope{}
+			if spec.TypeParams != nil {
+				i := 0
+				for _, param := range spec.TypeParams.List {
+					for _, paramName := range param.Names {
+						if i < len(args) {
+							inner[paramName.Name] = boundType{typ: args[i], env: env}
+						}
+						i++
+					}
+				}
+			}
+			typ, env = spec.Type, inner
 		}
-		return nil
 	}
 	shielded := map[ast.Expr]ast.Expr{}
-	var visit func(lit *ast.CompositeLit, typ ast.Expr)
-	visit = func(lit *ast.CompositeLit, typ ast.Expr) {
+	var visit func(lit *ast.CompositeLit, typ ast.Expr, env typeScope)
+	visit = func(lit *ast.CompositeLit, typ ast.Expr, env typeScope) {
 		if lit.Type != nil {
-			typ = lit.Type
+			typ, env = lit.Type, nil
 		}
-		typ = collection(typ)
+		typ, env = collection(typ, env)
 		var keyType, elemType ast.Expr
 		switch t := typ.(type) {
 		case *ast.MapType:
@@ -311,19 +349,19 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 					shielded[pair.Key] = key
 				}
 				if key, ok := pair.Key.(*ast.CompositeLit); ok {
-					visit(key, keyType)
+					visit(key, keyType, env)
 				}
 				elt = pair.Value
 			}
 			if value, ok := elt.(*ast.CompositeLit); ok {
-				visit(value, elemType)
+				visit(value, elemType, env)
 			}
 		}
 	}
 	for _, file := range files {
 		ast.Inspect(file, func(n ast.Node) bool {
 			if lit, ok := n.(*ast.CompositeLit); ok {
-				visit(lit, nil) // descending further is harmless: a shielded key is no longer an identifier
+				visit(lit, nil, nil) // descending further is harmless: a shielded key is no longer an identifier
 			}
 			return true
 		})
