@@ -331,6 +331,35 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 			typ, env = spec.Type, inner
 		}
 	}
+	// fieldNames over-approximates the struct field names the type arguments could reach, local types included.
+	fieldNames := func(args []ast.Expr, env typeScope) map[string]bool {
+		names := map[string]bool{}
+		seen := map[ast.Node]bool{} // a cyclic type declaration cannot loop forever
+		var walk func(node ast.Node, env typeScope)
+		walk = func(node ast.Node, env typeScope) {
+			ast.Inspect(node, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.Field:
+					for _, name := range n.Names {
+						names[name.Name] = true
+					}
+				case *ast.Ident:
+					if bound, ok := env[n.Name]; ok && !seen[bound.typ] {
+						seen[bound.typ] = true
+						walk(bound.typ, bound.env)
+					} else if spec := typeDecls[n.Name]; spec != nil && !seen[spec] {
+						seen[spec] = true
+						walk(spec.Type, nil)
+					}
+				}
+				return true
+			})
+		}
+		for _, arg := range args {
+			walk(arg, env)
+		}
+		return names
+	}
 	shielded := map[ast.Expr]ast.Expr{}
 	var visit func(lit *ast.CompositeLit, typ ast.Expr, env typeScope)
 	visit = func(lit *ast.CompositeLit, typ ast.Expr, env typeScope) {
@@ -339,6 +368,7 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 		}
 		typ, env = collection(typ, env)
 		var keyType, elemType ast.Expr
+		var fields map[string]bool
 		switch t := typ.(type) {
 		case *ast.MapType:
 			keyType, elemType = t.Key, t.Value
@@ -346,10 +376,13 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 			elemType = t.Elt
 		case *ast.SelectorExpr:
 			keyType, elemType = t, t // another package's non-generic type nests only its own or predeclared types
+		case *ast.IndexListExpr:
+			// Another package's generic type nests unknown types, so a key that may be a type argument's field stays private.
+			keyType, elemType, fields = t, t, fieldNames(t.Indices, env)
 		}
 		for _, elt := range lit.Elts {
 			if pair, ok := elt.(*ast.KeyValueExpr); ok {
-				if key, ok := pair.Key.(*ast.Ident); ok && typ != nil && !ast.IsExported(key.Name) {
+				if key, ok := pair.Key.(*ast.Ident); ok && typ != nil && !ast.IsExported(key.Name) && !fields[key.Name] {
 					pair.Key = &ast.ParenExpr{Lparen: key.Pos(), X: key, Rparen: key.End()}
 					shielded[pair.Key] = key
 				}

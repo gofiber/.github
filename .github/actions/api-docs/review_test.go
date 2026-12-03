@@ -272,7 +272,7 @@ func TestRenderInlineCodeLine(t *testing.T) {
 func TestPrivateKeyedLiterals(t *testing.T) {
 	t.Parallel()
 	dir := fixture(t)
-	source := "package sample\nimport \"net/http\"\nconst kindC Kind = 2\nvar Names = map[Kind]string{kindC: \"c\", KindB: \"b\"}\n" +
+	source := "package sample\nimport (\"net/http\"; \"example.test/sample/collections\")\nconst kindC Kind = 2\nvar Names = map[Kind]string{kindC: \"c\", KindB: \"b\"}\n" +
 		"var Flags = map[bool]string{true: \"yes\", false: \"no\"}\n" +
 		"const hidden = 0\ntype Box struct{ Public, hidden int }\n" +
 		"var Boxed = Box{Public: 1, hidden: 2}\nvar Nested = map[bool][]*Box{true: {{Public: 3, hidden: 4}}}\nvar Ref = []any{&map[bool]int{false: 1}}\n" +
@@ -280,11 +280,14 @@ func TestPrivateKeyedLiterals(t *testing.T) {
 		"type Rows[T any] []T\ntype Pad int\nvar Rowed = Rows[map[int]int]{{hidden: 6}}\n" +
 		"type Outer[U any] Rows[U]\nvar Outed = Outer[map[int]int]{{hidden: 7}}\n" +
 		"var Headers = http.Header{\"X\": {hidden: \"h\"}}\nvar Listed = []string{hidden: \"l\"}\n" +
-		"type Header http.Header\nvar Local = map[string]Header{\"a\": {\"X\": {hidden: \"m\"}}}\n"
+		"type Header http.Header\nvar Local = map[string]Header{\"a\": {\"X\": {hidden: \"m\"}}}\n" +
+		"var Imported = collections.Rows[map[int]string]{{hidden: \"i\"}}\ntype Cell struct{ Public, hidden int }\nvar ImportedBox = collections.Rows[Cell]{{Public: 8, hidden: 9}}\n"
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "collections"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "collections", "rows.go"), []byte("package collections\ntype Rows[T any] []T\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(source), 0o600))
 	docs, err := loadPackage(dir)
 	require.NoError(t, err)
-	out, err := render([]byte("<!-- go:doc Names Flags Boxed Nested Ref Looked Rowed Outed Headers Listed Local DefaultConfig -->\n<!-- /go:doc -->"), docs)
+	out, err := render([]byte("<!-- go:doc Names Flags Boxed Nested Ref Looked Rowed Outed Headers Listed Local Imported ImportedBox DefaultConfig -->\n<!-- /go:doc -->"), docs)
 	require.NoError(t, err)
 	require.Contains(t, string(out), "map[Kind]string{kindC: \"c\", KindB: \"b\"}")
 	require.Contains(t, string(out), "map[bool]string{true: \"yes\", false: \"no\"}")
@@ -297,6 +300,9 @@ func TestPrivateKeyedLiterals(t *testing.T) {
 	require.Contains(t, string(out), "http.Header{\"X\": {hidden: \"h\"}}")
 	require.Contains(t, string(out), "[]string{hidden: \"l\"}")
 	require.Contains(t, string(out), "map[string]Header{\"a\": {\"X\": {hidden: \"m\"}}}")
+	require.Contains(t, string(out), "collections.Rows[map[int]string]{{hidden: \"i\"}}")
+	require.Contains(t, string(out), "collections.Rows[Cell]{{Public: 8}}")
+	require.NotContains(t, string(out), "hidden: 9")
 	require.NotContains(t, string(out), "hidden: 2")
 	require.NotContains(t, string(out), "hidden: 4")
 	require.NotContains(t, string(out), "secret")
