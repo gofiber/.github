@@ -335,18 +335,14 @@ func shieldEntryKeys(files []*ast.File) (map[ast.Expr]ast.Expr, error) {
 			typ, env = spec.Type, inner
 		}
 	}
-	// fieldNames over-approximates the struct field names the type arguments could reach, local types included,
-	// and reports whether they also reach a map or array type.
-	fieldNames := func(args []ast.Expr, env typeScope) (map[string]bool, bool) {
+	// fieldNames over-approximates the struct field names the type arguments could reach, local types included.
+	fieldNames := func(args []ast.Expr, env typeScope) map[string]bool {
 		names := map[string]bool{}
-		collections := false
 		seen := map[ast.Node]bool{} // a cyclic type declaration cannot loop forever
 		var walk func(node ast.Node, env typeScope)
 		walk = func(node ast.Node, env typeScope) {
 			ast.Inspect(node, func(n ast.Node) bool {
 				switch n := n.(type) {
-				case *ast.MapType, *ast.ArrayType:
-					collections = true
 				case *ast.Field:
 					for _, name := range n.Names {
 						names[name.Name] = true
@@ -366,7 +362,7 @@ func shieldEntryKeys(files []*ast.File) (map[ast.Expr]ast.Expr, error) {
 		for _, arg := range args {
 			walk(arg, env)
 		}
-		return names, collections
+		return names
 	}
 	shielded := map[ast.Expr]ast.Expr{}
 	var ambiguous error
@@ -378,7 +374,6 @@ func shieldEntryKeys(files []*ast.File) (map[ast.Expr]ast.Expr, error) {
 		typ, env = collection(typ, env)
 		var keyType, elemType ast.Expr
 		var fields map[string]bool
-		var collections bool
 		switch t := typ.(type) {
 		case *ast.MapType:
 			keyType, elemType = t.Key, t.Value
@@ -387,13 +382,14 @@ func shieldEntryKeys(files []*ast.File) (map[ast.Expr]ast.Expr, error) {
 		case *ast.SelectorExpr:
 			keyType, elemType = t, t // another package's non-generic type nests only its own or predeclared types
 		case *ast.IndexListExpr:
-			// Another package's generic type nests unknown types, so a key that may be a type argument's field stays private.
+			// Another package's generic type nests unknown types: its hidden body may hold a map or array,
+			// so a key that may be a type argument's field is ambiguous without type checking.
 			keyType, elemType = t, t
-			fields, collections = fieldNames(t.Indices, env)
+			fields = fieldNames(t.Indices, env)
 		}
 		for _, elt := range lit.Elts {
 			if pair, ok := elt.(*ast.KeyValueExpr); ok {
-				if key, ok := pair.Key.(*ast.Ident); ok && fields[key.Name] && collections && ambiguous == nil {
+				if key, ok := pair.Key.(*ast.Ident); ok && fields[key.Name] && ambiguous == nil {
 					ambiguous = fmt.Errorf("%w: %s", errAmbiguousKey, key.Name)
 				}
 				if key, ok := pair.Key.(*ast.Ident); ok && typ != nil && !ast.IsExported(key.Name) && !fields[key.Name] {

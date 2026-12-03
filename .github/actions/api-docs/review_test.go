@@ -281,13 +281,13 @@ func TestPrivateKeyedLiterals(t *testing.T) {
 		"type Outer[U any] Rows[U]\nvar Outed = Outer[map[int]int]{{hidden: 7}}\n" +
 		"var Headers = http.Header{\"X\": {hidden: \"h\"}}\nvar Listed = []string{hidden: \"l\"}\n" +
 		"type Header http.Header\nvar Local = map[string]Header{\"a\": {\"X\": {hidden: \"m\"}}}\n" +
-		"var Imported = collections.Rows[map[int]string]{{hidden: \"i\"}}\ntype Cell struct{ Public, hidden int }\nvar ImportedBox = collections.Rows[Cell]{{Public: 8, hidden: 9}}\n"
+		"var Imported = collections.Rows[map[int]string]{{hidden: \"i\"}}\n"
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "collections"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "collections", "rows.go"), []byte("package collections\ntype Rows[T any] []T\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(source), 0o600))
 	docs, err := loadPackage(dir)
 	require.NoError(t, err)
-	out, err := render([]byte("<!-- go:doc Names Flags Boxed Nested Ref Looked Rowed Outed Headers Listed Local Imported ImportedBox DefaultConfig -->\n<!-- /go:doc -->"), docs)
+	out, err := render([]byte("<!-- go:doc Names Flags Boxed Nested Ref Looked Rowed Outed Headers Listed Local Imported DefaultConfig -->\n<!-- /go:doc -->"), docs)
 	require.NoError(t, err)
 	require.Contains(t, string(out), "map[Kind]string{kindC: \"c\", KindB: \"b\"}")
 	require.Contains(t, string(out), "map[bool]string{true: \"yes\", false: \"no\"}")
@@ -301,16 +301,22 @@ func TestPrivateKeyedLiterals(t *testing.T) {
 	require.Contains(t, string(out), "[]string{hidden: \"l\"}")
 	require.Contains(t, string(out), "map[string]Header{\"a\": {\"X\": {hidden: \"m\"}}}")
 	require.Contains(t, string(out), "collections.Rows[map[int]string]{{hidden: \"i\"}}")
-	require.Contains(t, string(out), "collections.Rows[Cell]{{Public: 8}}")
-	require.NotContains(t, string(out), "hidden: 9")
 	require.NotContains(t, string(out), "hidden: 2")
 	require.NotContains(t, string(out), "hidden: 4")
 	require.NotContains(t, string(out), "secret")
-	// A key that is both a reachable struct field and possibly a map key cannot be resolved without type checking.
-	ambiguous := "package sample\nimport \"example.test/sample/collections\"\nconst slot = 0\ntype Cell struct{ slot int }\nvar Values = collections.Rows[map[int]Cell]{{slot: {}}}\n"
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(ambiguous), 0o600))
-	_, err = loadPackage(dir)
-	require.ErrorIs(t, err, errAmbiguousKey)
+	// Under another package's generic type, a key named like a reachable struct field may also be a map key
+	// hidden in that type's body, which cannot be resolved without type checking.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "collections", "rows.go"), []byte("package collections\ntype Rows[T any] []T\ntype Maps[T any] []map[int]T\n"), 0o600))
+	for _, literal := range []string{
+		"collections.Rows[map[int]Cell]{{slot: {}}}",
+		"collections.Maps[Cell]{{slot: {}}}",
+		"collections.Rows[Cell]{{Public: 8, slot: 9}}",
+	} {
+		ambiguous := "package sample\nimport \"example.test/sample/collections\"\nconst slot = 0\ntype Cell struct{ Public, slot int }\nvar Values = " + literal + "\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(ambiguous), 0o600))
+		_, err = loadPackage(dir)
+		require.ErrorIs(t, err, errAmbiguousKey, literal)
+	}
 }
 
 // TestRenderDamagedBlock regenerates a block whose old body has an unclosed fence.
