@@ -347,6 +347,24 @@ func shieldEntryKeys(files []*ast.File) (map[ast.Expr]ast.Expr, error) {
 					for _, name := range n.Names {
 						names[name.Name] = true
 					}
+					if len(n.Names) == 0 { // an embedded field is named after its type: T, *T, pkg.T or T[A]
+						typ := n.Type
+						if star, ok := typ.(*ast.StarExpr); ok {
+							typ = star.X
+						}
+						switch t := typ.(type) {
+						case *ast.IndexExpr:
+							typ = t.X
+						case *ast.IndexListExpr:
+							typ = t.X
+						}
+						if sel, ok := typ.(*ast.SelectorExpr); ok {
+							typ = sel.Sel
+						}
+						if ident, ok := typ.(*ast.Ident); ok {
+							names[ident.Name] = true
+						}
+					}
 				case *ast.Ident:
 					if bound, ok := env[n.Name]; ok && !seen[bound.typ] {
 						seen[bound.typ] = true

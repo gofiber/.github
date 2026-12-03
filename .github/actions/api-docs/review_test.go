@@ -311,8 +311,11 @@ func TestPrivateKeyedLiterals(t *testing.T) {
 		"collections.Rows[map[int]Cell]{{slot: {}}}",
 		"collections.Maps[Cell]{{slot: {}}}",
 		"collections.Rows[Cell]{{Public: 8, slot: 9}}",
+		"collections.Rows[Embed]{{inner: inner{}}}",
+		"collections.Rows[*Embed]{{inner: inner{}}}",
+		"collections.Rows[Wrap]{{box: box[int]{}}}",
 	} {
-		ambiguous := "package sample\nimport \"example.test/sample/collections\"\nconst slot = 0\ntype Cell struct{ Public, slot int }\nvar Values = " + literal + "\n"
+		ambiguous := "package sample\nimport \"example.test/sample/collections\"\nconst slot = 0\ntype Cell struct{ Public, slot int }\ntype inner struct{}\ntype Embed struct{ *inner }\ntype box[T any] struct{}\ntype Wrap struct{ box[int] }\nvar Values = " + literal + "\n"
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(ambiguous), 0o600))
 		_, err = loadPackage(dir)
 		require.ErrorIs(t, err, errAmbiguousKey, literal)
