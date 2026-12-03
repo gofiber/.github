@@ -306,6 +306,11 @@ func TestPrivateKeyedLiterals(t *testing.T) {
 	require.NotContains(t, string(out), "hidden: 2")
 	require.NotContains(t, string(out), "hidden: 4")
 	require.NotContains(t, string(out), "secret")
+	// A key that is both a reachable struct field and possibly a map key cannot be resolved without type checking.
+	ambiguous := "package sample\nimport \"example.test/sample/collections\"\nconst slot = 0\ntype Cell struct{ slot int }\nvar Values = collections.Rows[map[int]Cell]{{slot: {}}}\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(ambiguous), 0o600))
+	_, err = loadPackage(dir)
+	require.ErrorIs(t, err, errAmbiguousKey)
 }
 
 // TestRenderDamagedBlock regenerates a block whose old body has an unclosed fence.

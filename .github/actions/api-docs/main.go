@@ -32,6 +32,7 @@ var (
 	errAmbiguousSymbol   = errors.New("ambiguous declaration or example name")
 	errGeneratedMarker   = errors.New("generated text contains a go:doc marker")
 	errUndocumentedAPI   = errors.New("exported declarations are not documented")
+	errAmbiguousKey      = errors.New("literal key may be a private struct field or a map or array key; name it differently or give the literal an explicit type")
 	fencePattern         = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 	majorVersion         = regexp.MustCompile(`^v\d+$`)
 	nearMarker           = regexp.MustCompile(`^<!--\s*/?go:doc`)
@@ -158,7 +159,10 @@ func loadPackage(dir string) (packageDocs, error) {
 		sources = append(sources, file)
 		maps.Copy(commentMap, ast.NewCommentMap(fset, file, file.Comments))
 	}
-	shielded := shieldEntryKeys(sources)
+	shielded, err := shieldEntryKeys(sources)
+	if err != nil {
+		return packageDocs{}, err
+	}
 	examples := doc.Examples(tests...)
 	pkg, err := doc.NewFromFiles(fset, files, info.ImportPath)
 	if err != nil {
@@ -262,7 +266,7 @@ type boundType struct {
 // shieldEntryKeys wraps the unexported keys of map and array literals in parentheses and returns wrapper to key.
 // go/doc drops every element keyed by an unexported identifier, but only struct fields are private;
 // a map or array entry keyed by a private or predeclared constant such as true is part of the value.
-func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
+func shieldEntryKeys(files []*ast.File) (map[ast.Expr]ast.Expr, error) {
 	typeDecls := map[string]*ast.TypeSpec{}
 	for _, file := range files {
 		for _, decl := range file.Decls {
@@ -331,14 +335,18 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 			typ, env = spec.Type, inner
 		}
 	}
-	// fieldNames over-approximates the struct field names the type arguments could reach, local types included.
-	fieldNames := func(args []ast.Expr, env typeScope) map[string]bool {
+	// fieldNames over-approximates the struct field names the type arguments could reach, local types included,
+	// and reports whether they also reach a map or array type.
+	fieldNames := func(args []ast.Expr, env typeScope) (map[string]bool, bool) {
 		names := map[string]bool{}
+		collections := false
 		seen := map[ast.Node]bool{} // a cyclic type declaration cannot loop forever
 		var walk func(node ast.Node, env typeScope)
 		walk = func(node ast.Node, env typeScope) {
 			ast.Inspect(node, func(n ast.Node) bool {
 				switch n := n.(type) {
+				case *ast.MapType, *ast.ArrayType:
+					collections = true
 				case *ast.Field:
 					for _, name := range n.Names {
 						names[name.Name] = true
@@ -358,9 +366,10 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 		for _, arg := range args {
 			walk(arg, env)
 		}
-		return names
+		return names, collections
 	}
 	shielded := map[ast.Expr]ast.Expr{}
+	var ambiguous error
 	var visit func(lit *ast.CompositeLit, typ ast.Expr, env typeScope)
 	visit = func(lit *ast.CompositeLit, typ ast.Expr, env typeScope) {
 		if lit.Type != nil {
@@ -369,6 +378,7 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 		typ, env = collection(typ, env)
 		var keyType, elemType ast.Expr
 		var fields map[string]bool
+		var collections bool
 		switch t := typ.(type) {
 		case *ast.MapType:
 			keyType, elemType = t.Key, t.Value
@@ -378,10 +388,14 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 			keyType, elemType = t, t // another package's non-generic type nests only its own or predeclared types
 		case *ast.IndexListExpr:
 			// Another package's generic type nests unknown types, so a key that may be a type argument's field stays private.
-			keyType, elemType, fields = t, t, fieldNames(t.Indices, env)
+			keyType, elemType = t, t
+			fields, collections = fieldNames(t.Indices, env)
 		}
 		for _, elt := range lit.Elts {
 			if pair, ok := elt.(*ast.KeyValueExpr); ok {
+				if key, ok := pair.Key.(*ast.Ident); ok && fields[key.Name] && collections && ambiguous == nil {
+					ambiguous = fmt.Errorf("%w: %s", errAmbiguousKey, key.Name)
+				}
 				if key, ok := pair.Key.(*ast.Ident); ok && typ != nil && !ast.IsExported(key.Name) && !fields[key.Name] {
 					pair.Key = &ast.ParenExpr{Lparen: key.Pos(), X: key, Rparen: key.End()}
 					shielded[pair.Key] = key
@@ -404,7 +418,7 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 			return true
 		})
 	}
-	return shielded
+	return shielded, ambiguous
 }
 
 // innerComments returns the comments go/doc's filtered declaration still reaches, minus its doc comment.
