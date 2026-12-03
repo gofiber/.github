@@ -299,6 +299,9 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 			}
 			name, ok := typ.(*ast.Ident)
 			if !ok {
+				if _, foreign := typ.(*ast.SelectorExpr); foreign && args != nil {
+					return &ast.IndexListExpr{X: typ, Indices: args}, env // its elements may be this package's type arguments
+				}
 				if args != nil {
 					continue
 				}
@@ -341,6 +344,8 @@ func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
 			keyType, elemType = t.Key, t.Value
 		case *ast.ArrayType:
 			elemType = t.Elt
+		case *ast.SelectorExpr:
+			keyType, elemType = t, t // another package's non-generic type nests only its own or predeclared types
 		}
 		for _, elt := range lit.Elts {
 			if pair, ok := elt.(*ast.KeyValueExpr); ok {
