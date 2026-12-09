@@ -35,7 +35,7 @@ jobs:
     steps:
       - name: Apply labels
         id: labeler
-        uses: gofiber/multi-labeler@f6caed2c046e0e338d02c431473a5af752f3115c # v0.4.5
+        uses: gofiber/multi-labeler@fb081a8d565b91b2ea689c77370823bdaf8bba55 # v0.4.6
         with:
           github-token: ${{ secrets.github-token != '' && secrets.github-token || secrets.GITHUB_TOKEN }}
           config-path: ${{ inputs.config-path }}
