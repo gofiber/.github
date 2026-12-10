@@ -12,6 +12,7 @@ import (
 	"go/doc"
 	"go/parser"
 	"go/printer"
+	"go/scanner"
 	"go/token"
 	"go/types"
 	"maps"
@@ -129,7 +130,8 @@ func loadPackage(dir string) (packageDocs, error) {
 	cmd := exec.Command("go", "list", "-find", "-json=Dir,ImportPath,GoFiles,CgoFiles,TestGoFiles,XTestGoFiles", ".")
 	cmd.Dir = dir
 	// go list only selects files, so cgo needs no C compiler here.
-	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=1")
+	// GOENV=off keeps `go env -w` values from refilling the emptied GOFLAGS and GOEXPERIMENT, which pick build tags.
+	cmd.Env = append(os.Environ(), "GOENV=off", "GOFLAGS=", "GOEXPERIMENT=", "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=1")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
@@ -159,7 +161,7 @@ func loadPackage(dir string) (packageDocs, error) {
 		sources = append(sources, file)
 		maps.Copy(commentMap, ast.NewCommentMap(fset, file, file.Comments))
 	}
-	shielded, err := shieldEntryKeys(sources)
+	shielded, err := shieldEntryKeys(fset, sources)
 	if err != nil {
 		return packageDocs{}, err
 	}
@@ -266,7 +268,7 @@ type boundType struct {
 // shieldEntryKeys wraps the unexported keys of map and array literals in parentheses and returns wrapper to key.
 // go/doc drops every element keyed by an unexported identifier, but only struct fields are private;
 // a map or array entry keyed by a private or predeclared constant such as true is part of the value.
-func shieldEntryKeys(files []*ast.File) (map[ast.Expr]ast.Expr, error) {
+func shieldEntryKeys(fset *token.FileSet, files []*ast.File) (map[ast.Expr]ast.Expr, error) {
 	typeDecls := map[string]*ast.TypeSpec{}
 	for _, file := range files {
 		for _, decl := range file.Decls {
@@ -407,8 +409,9 @@ func shieldEntryKeys(files []*ast.File) (map[ast.Expr]ast.Expr, error) {
 		}
 		for _, elt := range lit.Elts {
 			if pair, ok := elt.(*ast.KeyValueExpr); ok {
-				if key, ok := pair.Key.(*ast.Ident); ok && fields[key.Name] && ambiguous == nil {
-					ambiguous = fmt.Errorf("%w: %s", errAmbiguousKey, key.Name)
+				// go/doc keeps exported keys either way, so only an unexported one can be wrongly dropped.
+				if key, ok := pair.Key.(*ast.Ident); ok && fields[key.Name] && !ast.IsExported(key.Name) && ambiguous == nil {
+					ambiguous = fmt.Errorf("%w: %s: %s", errAmbiguousKey, fset.Position(key.Pos()), key.Name)
 				}
 				if key, ok := pair.Key.(*ast.Ident); ok && typ != nil && !ast.IsExported(key.Name) && !fields[key.Name] {
 					pair.Key = &ast.ParenExpr{Lparen: key.Pos(), X: key, Rparen: key.End()}
@@ -424,13 +427,28 @@ func shieldEntryKeys(files []*ast.File) (map[ast.Expr]ast.Expr, error) {
 			}
 		}
 	}
+	// Only exported package-level values are published; go/doc drops function bodies and unexported values.
 	for _, file := range files {
-		ast.Inspect(file, func(n ast.Node) bool {
-			if lit, ok := n.(*ast.CompositeLit); ok {
-				visit(lit, nil, nil) // descending further is harmless: a shielded key is no longer an identifier
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR && gen.Tok != token.CONST {
+				continue
 			}
-			return true
-		})
+			for _, spec := range gen.Specs {
+				spec, ok := spec.(*ast.ValueSpec)
+				if !ok || !slices.ContainsFunc(spec.Names, (*ast.Ident).IsExported) {
+					continue
+				}
+				for _, value := range spec.Values {
+					ast.Inspect(value, func(n ast.Node) bool {
+						if lit, ok := n.(*ast.CompositeLit); ok {
+							visit(lit, nil, nil) // descending further is harmless: a shielded key is no longer an identifier
+						}
+						return true
+					})
+				}
+			}
+		}
 	}
 	return shielded, ambiguous
 }
@@ -589,7 +607,15 @@ func render(markdown []byte, docs packageDocs) ([]byte, error) {
 					fence = ""
 				}
 			}
-			if fence != "" || match != nil || codeIndented(content) {
+			if fence != "" || match != nil {
+				fmt.Fprint(&result, line)
+				continue
+			}
+			if codeIndented(content) {
+				// An indented marker may sit in a list item, where CommonMark does not read it as code.
+				if nearMarker.MatchString(strings.TrimSpace(content)) {
+					return nil, fmt.Errorf("%w: indented marker at line %d", errMalformedBlocks, index+1)
+				}
 				fmt.Fprint(&result, line)
 				continue
 			}
@@ -686,7 +712,7 @@ func renderSymbols(names []string, docs packageDocs, selected map[ast.Node]bool)
 		if symbol.fragment {
 			// Drop the wrapper's braces and one indent level from every line, not only the first.
 			printed = printed[bytes.IndexByte(printed, '{')+1 : bytes.LastIndexByte(printed, '}')]
-			printed = bytes.TrimSpace(bytes.ReplaceAll(printed, []byte("\n    "), []byte("\n")))
+			printed = bytes.TrimSpace(dedent(printed))
 		}
 		goFence := codeFence(append([]byte(symbol.text), printed...))
 		fmt.Fprintln(&code)
@@ -712,6 +738,33 @@ func renderSymbols(names []string, docs packageDocs, selected map[ast.Node]bool)
 		return nil, errGeneratedMarker
 	}
 	return code.Bytes(), nil
+}
+
+// dedent drops one indent level from each printed line, except lines inside a raw string, which print verbatim.
+func dedent(src []byte) []byte {
+	file := token.NewFileSet().AddFile("", -1, len(src))
+	var scan scanner.Scanner
+	scan.Init(file, src, nil, scanner.ScanComments)
+	var raw [][2]int
+	for {
+		pos, tok, lit := scan.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok == token.STRING && lit[0] == '`' {
+			raw = append(raw, [2]int{file.Offset(pos), file.Offset(pos) + len(lit)})
+		}
+	}
+	var out bytes.Buffer
+	offset := 0
+	for line := range bytes.Lines(src) {
+		if !slices.ContainsFunc(raw, func(r [2]int) bool { return r[0] < offset && offset < r[1] }) {
+			line = bytes.TrimPrefix(line, []byte("    "))
+		}
+		out.Write(line)
+		offset += len(line)
+	}
+	return out.Bytes()
 }
 
 // codeFence returns a backtick fence longer than any backtick run in content, so content cannot close it.

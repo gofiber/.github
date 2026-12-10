@@ -12,10 +12,6 @@ inputs:
     description: Package pattern passed to `go generate`.
     required: false
     default: ./...
-  docs:
-    description: Path checked for drift after generating, relative to the repository root.
-    required: false
-    default: docs
 
 runs:
   using: composite
@@ -26,8 +22,8 @@ runs:
       run: |
         set -euo pipefail
         bin="$RUNNER_TEMP/genapidocs-bin"
-        # the host build must not inherit the caller's target, or the binary will not run here
-        GOOS= GOARCH= CGO_ENABLED=0 go build -trimpath -o "$bin/genapidocs" .
+        # the host build must not inherit the caller's target or flags, from the environment or `go env -w`
+        GOENV=off GOFLAGS= GOOS= GOARCH= CGO_ENABLED=0 go build -trimpath -o "$bin/genapidocs" .
         echo "$bin" >> "$GITHUB_PATH"
 
     - name: Regenerate API docs
@@ -39,13 +35,14 @@ runs:
         read -ra pkgs <<< "$PACKAGES"
         go generate -run genapidocs "${pkgs[@]}"
 
+    # genapidocs only rewrites its -out pages, so the whole tree is checked wherever they live
     - name: Check for drift
       shell: bash
       env:
-        DOCS: ${{ inputs.docs }}
+        PACKAGES: ${{ inputs.packages }}
       run: |
         set -euo pipefail
-        if ! git diff --exit-code -- "$DOCS"; then
-          echo "::error::Generated API docs are out of date. Run 'go generate -run genapidocs ./...' and commit the result."
+        if ! git diff --exit-code; then
+          echo "::error::Generated API docs are out of date. Build genapidocs from a gofiber/.github clone with 'go build -C .github/actions/api-docs -o \"\$(go env GOPATH)/bin/genapidocs\" .', then run 'go generate -run genapidocs $PACKAGES' and commit the result."
           exit 1
         fi

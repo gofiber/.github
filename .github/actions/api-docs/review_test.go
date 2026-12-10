@@ -89,6 +89,10 @@ func TestRenderNearMarkers(t *testing.T) {
 		"<!-- go:doc-all-->\n",
 		"<!-- go:doc -->\n",
 		"- item\n  <!--go:doc Config -->\n",
+		// Indented markers may sit in a list item, which CommonMark does not read as code.
+		"1. Configure:\n\n    <!-- go:doc Other -->\n    stale text\n    <!-- /go:doc -->\n",
+		"\t<!-- go:docs Other -->\n",
+		" \t<!-- /go:doc -->\n",
 	} {
 		_, err := render([]byte(page+"<!-- go:doc Config -->\n<!-- /go:doc -->\n"), packageDocs{})
 		require.ErrorIs(t, err, errMalformedBlocks, page)
@@ -156,9 +160,7 @@ func TestRenderMarkerLayout(t *testing.T) {
 		{name: "backticks", prefix: "```markdown\n<!-- go:doc-all -->\n<!-- go:doc Missing -->\n<!-- /go:doc -->\n```\n"},
 		{name: "long fence", prefix: "````markdown\n```\n<!-- go:doc Missing -->\n<!-- /go:doc -->\n````\n"},
 		{name: "tilde fence", prefix: "~~~markdown\n```\n<!-- go:doc Missing -->\n<!-- /go:doc -->\n~~~\n"},
-		{name: "spaces", prefix: "    <!-- go:doc Missing -->\n    <!-- /go:doc -->\n"},
-		{name: "tabs", prefix: "\t<!-- go:doc Missing -->\n\t<!-- /go:doc -->\n"},
-		{name: "mixed", prefix: " \t<!-- go:doc Missing -->\n   \t<!-- /go:doc -->\n"},
+		{name: "indented code", prefix: "    func main() {}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -319,7 +321,32 @@ func TestPrivateKeyedLiterals(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(ambiguous), 0o600))
 		_, err = loadPackage(dir)
 		require.ErrorIs(t, err, errAmbiguousKey, literal)
+		require.ErrorContains(t, err, "names.go:9:", literal)
 	}
+	// Exported keys and literals go/doc never publishes are not ambiguous.
+	for _, decl := range []string{
+		"var Values = collections.Rows[Cell]{{Public: 8}}",
+		"func helper() { _ = collections.Rows[Cell]{{slot: 9}} }",
+		"var values = collections.Rows[Cell]{{slot: 9}}",
+	} {
+		source := "package sample\nimport \"example.test/sample/collections\"\ntype Cell struct{ Public, slot int }\n" + decl + "\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "names.go"), []byte(source), 0o600))
+		_, err = loadPackage(dir)
+		require.NoError(t, err, decl)
+	}
+}
+
+// TestRenderRawStringField keeps a field's multi-line raw string tag byte for byte.
+func TestRenderRawStringField(t *testing.T) {
+	t.Parallel()
+	dir := fixture(t)
+	source := "package sample\n// Tagged has a two-line tag.\ntype Tagged struct {\n\tField string `json:\"field\"\n    note:\"x\"`\n}\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tagged.go"), []byte(source), 0o600))
+	docs, err := loadPackage(dir)
+	require.NoError(t, err)
+	out, err := render([]byte("<!-- go:doc Tagged.Field -->\n<!-- /go:doc -->\n"), docs)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "Field string `json:\"field\"\n    note:\"x\"`")
 }
 
 // TestRenderDamagedBlock regenerates a block whose old body has an unclosed fence.
