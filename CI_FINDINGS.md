@@ -79,6 +79,7 @@ handled per repo, both easy to get wrong:
 | awesome-fiber | `^Linter\|^actionlint /` |
 | benchmarks | `^compare\|^lint /\|^actionlint /` |
 | multi-labeler | `^Test\|^Build\|^Lint \|^Package\|^Multi Labeler\|^actionlint /` |
+| skills | `^actionlint /` |
 
 A caller therefore looks like this, and the `permissions` block is mandatory because
 a called workflow can never hold more rights than its caller:

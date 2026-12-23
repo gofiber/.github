@@ -38,6 +38,8 @@ feature request template:
   [gofiber/template](https://github.com/gofiber/template/issues/new/choose)
 - Recipes:
   [gofiber/recipes](https://github.com/gofiber/recipes/issues/new/choose)
+- Agent skills:
+  [gofiber/skills](https://github.com/gofiber/skills/issues/new/choose)
 
 Documentation problems belong in the repository the page is written in, see
 the [contributing guidelines][contributing]. Problems with the website itself
