@@ -61,6 +61,7 @@ func main() {
 | [boilerplate](https://github.com/gofiber/boilerplate) | Starter project for new Fiber applications |
 | [awesome-fiber](https://github.com/gofiber/awesome-fiber) | Curated list of middleware, tools, articles and projects |
 | [benchmarks](https://github.com/gofiber/benchmarks) | Request benchmarks for Fiber v2 and v3 |
+| [skills](https://github.com/gofiber/skills) | Agent skills for writing Fiber v3 code |
 | [docs](https://github.com/gofiber/docs) | Source of [docs.gofiber.io](https://docs.gofiber.io) |
 
 ## 🤝 Contributing
