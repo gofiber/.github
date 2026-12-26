@@ -22,6 +22,11 @@ on:
         required: false
         type: string
         default: go.mod
+      working-directory:
+        description: Directory the generator runs in, for a package in a nested module.
+        required: false
+        type: string
+        default: .
 
 permissions:
   contents: read
@@ -48,3 +53,4 @@ jobs:
       - uses: ./.genapidocs/.github/actions/api-docs
         with:
           packages: ${{ inputs.packages }}
+          working-directory: ${{ inputs.working-directory }}

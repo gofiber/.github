@@ -16,7 +16,7 @@ func fixture(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	files := map[string]string{
-		"go.mod": "module example.test/sample\n\ngo 1.26.0\n",
+		"go.mod": "module example.test/sample\n\ngo 1.25.0\n",
 		"sample.go": `package sample
 
 // Config contains public settings.

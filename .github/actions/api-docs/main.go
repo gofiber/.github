@@ -221,6 +221,10 @@ func loadPackage(dir string) (packageDocs, error) {
 		}
 		for _, field := range fields {
 			list := &ast.FieldList{List: []*ast.Field{field}}
+			// keep the member's trailing comment inside the wrapper, so the fragment cut keeps it
+			if field.Comment != nil {
+				list.Closing = field.Comment.End()
+			}
 			var member ast.Expr = &ast.StructType{Fields: list}
 			if isInterface {
 				member = &ast.InterfaceType{Methods: list}
@@ -758,11 +762,12 @@ func dedent(src []byte) []byte {
 	var out bytes.Buffer
 	offset := 0
 	for line := range bytes.Lines(src) {
-		if !slices.ContainsFunc(raw, func(r [2]int) bool { return r[0] < offset && offset < r[1] }) {
+		start := offset
+		offset += len(line)
+		if !slices.ContainsFunc(raw, func(r [2]int) bool { return r[0] < start && start < r[1] }) {
 			line = bytes.TrimPrefix(line, []byte("    "))
 		}
 		out.Write(line)
-		offset += len(line)
 	}
 	return out.Bytes()
 }

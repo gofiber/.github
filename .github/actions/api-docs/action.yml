@@ -12,6 +12,10 @@ inputs:
     description: Package pattern passed to `go generate`.
     required: false
     default: ./...
+  working-directory:
+    description: Directory the generator runs in, for a package in a nested module.
+    required: false
+    default: .
 
 runs:
   using: composite
@@ -28,11 +32,17 @@ runs:
 
     - name: Regenerate API docs
       shell: bash
+      working-directory: ${{ inputs.working-directory }}
       env:
         PACKAGES: ${{ inputs.packages }}
       run: |
         set -euo pipefail
-        read -ra pkgs <<< "$PACKAGES"
+        read -rd '' -a pkgs <<< "$PACKAGES" || true
+        # go generate exits 0 when no directive matches, so a misspelled or nested-module directive would pass
+        if ! go generate -n -run genapidocs "${pkgs[@]}" 2>&1 | grep genapidocs >/dev/null; then
+          echo "::error::No '//go:generate genapidocs' directive found in $PACKAGES"
+          exit 1
+        fi
         go generate -run genapidocs "${pkgs[@]}"
 
     # genapidocs only rewrites its -out pages, so the whole tree is checked wherever they live

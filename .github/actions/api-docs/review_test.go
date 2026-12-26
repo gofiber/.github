@@ -349,6 +349,28 @@ func TestRenderRawStringField(t *testing.T) {
 	require.Contains(t, string(out), "Field string `json:\"field\"\n    note:\"x\"`")
 }
 
+// TestRenderMemberComments keeps a member's trailing comment and a nested struct's indentation.
+func TestRenderMemberComments(t *testing.T) {
+	t.Parallel()
+	dir := fixture(t)
+	source := "package sample\n" +
+		"// Cookie holds the cookie settings.\n" +
+		"type Cookie struct {\n" +
+		"\tPath string // e.g. /{id}/x\n" +
+		"\tTLS  struct {\n" +
+		"\t\tCert string `json:\"cert\"`\n" +
+		"\t\tKey  string `json:\"key\"`\n" +
+		"\t} `json:\"tls\"`\n" +
+		"}\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cookie.go"), []byte(source), 0o600))
+	docs, err := loadPackage(dir)
+	require.NoError(t, err)
+	out, err := render([]byte("<!-- go:doc Cookie.Path Cookie.TLS -->\n<!-- /go:doc -->"), docs)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "```go\nPath string // e.g. /{id}/x\n```")
+	require.Contains(t, string(out), "TLS struct {\n    Cert string `json:\"cert\"`\n    Key  string `json:\"key\"`\n} `json:\"tls\"`")
+}
+
 // TestRenderDamagedBlock regenerates a block whose old body has an unclosed fence.
 func TestRenderDamagedBlock(t *testing.T) {
 	t.Parallel()
