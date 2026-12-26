@@ -1,0 +1,58 @@
+name: API docs
+description: >
+  Builds the genapidocs generator that lives next to this action.yml, puts it on
+  PATH, runs every `//go:generate genapidocs ...` directive in the selected
+  packages and fails when a generated Markdown block drifts from its Go source.
+  Go must already be set up by the caller: go/printer output follows the caller's
+  toolchain. File selection does not follow the caller: genapidocs always lists
+  packages as linux/amd64 with cgo on.
+
+inputs:
+  packages:
+    description: Package pattern passed to `go generate`.
+    required: false
+    default: ./...
+  working-directory:
+    description: Directory the generator runs in, for a package in a nested module.
+    required: false
+    default: .
+
+runs:
+  using: composite
+  steps:
+    - name: Build genapidocs
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        bin="$RUNNER_TEMP/genapidocs-bin"
+        # the host build must not inherit the caller's target or flags, from the environment or `go env -w`
+        GOENV=off GOFLAGS= GOOS= GOARCH= CGO_ENABLED=0 go build -trimpath -o "$bin/genapidocs" .
+        echo "$bin" >> "$GITHUB_PATH"
+
+    - name: Regenerate API docs
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        read -rd '' -a pkgs <<< "$PACKAGES" || true
+        # go generate exits 0 when no directive matches, so a misspelled or nested-module directive would pass
+        if ! go generate -n -run genapidocs "${pkgs[@]}" 2>&1 | grep genapidocs >/dev/null; then
+          echo "::error::No '//go:generate genapidocs' directive found in $PACKAGES"
+          exit 1
+        fi
+        go generate -run genapidocs "${pkgs[@]}"
+
+    # genapidocs only rewrites its -out pages, so the whole tree is checked wherever they live
+    - name: Check for drift
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        if ! git diff --exit-code; then
+          echo "::error::Generated API docs are out of date. Build genapidocs from a gofiber/.github clone with 'go build -C .github/actions/api-docs -o \"\$(go env GOPATH)/bin/genapidocs\" .', then run 'go generate -run genapidocs $PACKAGES' and commit the result."
+          exit 1
+        fi
