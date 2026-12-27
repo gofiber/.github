@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -526,6 +527,11 @@ func selfContained(file *ast.File) bool {
 		name := filepath.Base(importPath)
 		if dir := filepath.Dir(importPath); majorVersion.MatchString(name) && dir != "." {
 			name = filepath.Base(dir)
+		}
+		// Since Go 1.26, go/doc drops a "go-" prefix and cuts at the first non-identifier rune (go-redis -> redis, sentry-go -> sentry).
+		name = strings.TrimPrefix(name, "go-")
+		if end := strings.IndexFunc(name, func(r rune) bool { return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) }); end >= 0 {
+			name = name[:end]
 		}
 		if spec.Name != nil {
 			name = spec.Name.Name

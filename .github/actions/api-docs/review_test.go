@@ -226,6 +226,8 @@ func TestSelfContainedSelectors(t *testing.T) {
 		"import \"fmt\"\nfunc Example() { fmt.Println(shared.Value) }":                                          false,
 		"import \"github.com/gofiber/fiber/v3\"\nfunc Example() { fiber.New() }":                                true,
 		"import f \"fmt\"\nfunc Example() { f.Println(1) }":                                                     true,
+		"import \"github.com/redis/go-redis/v9\"\nfunc Example() { redis.NewClient(nil) }":                      true,
+		"import \"github.com/getsentry/sentry-go\"\nfunc Example() { sentry.Init() }":                           true,
 		"import \"net/http\"\nfunc Example() { _ = http.MethodGet }\nvar helper = 1":                            true,
 		"import . \"fmt\"\nfunc Example() { Println(shared.Value) }":                                            false,
 		"import . \"fmt\"\nfunc Example() { Println(Sprint(1)) }":                                               true,
