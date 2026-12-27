@@ -400,3 +400,24 @@ func TestWriteAtomicSymlink(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "new", string(content))
 }
+
+// TestPlayableKeys rejects a function example whose map key needs an import or declaration go/doc left out.
+func TestPlayableKeys(t *testing.T) {
+	t.Parallel()
+	dir := fixture(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "support_test.go"), []byte("package sample_test\nconst key = \"x\"\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "keys_test.go"), []byte(`package sample_test
+import (
+	"fmt"
+	"net/http"
+)
+func ExampleConfig_import() { fmt.Println(map[string]int{http.MethodGet: 1}) }
+func ExampleConfig_const() { fmt.Println(map[string]int{key: 1}) }
+func ExampleConfig_local() { k := "x"; fmt.Println(map[string]int{k: 1}) }
+`), 0o600))
+	docs, err := loadPackage(dir)
+	require.NoError(t, err)
+	require.Nil(t, docs.symbols["ExampleConfig_import"].node)
+	require.Nil(t, docs.symbols["ExampleConfig_const"].node)
+	require.NotNil(t, docs.symbols["ExampleConfig_local"].node)
+}

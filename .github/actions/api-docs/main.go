@@ -97,7 +97,7 @@ func writeAtomic(path string, data []byte) error {
 	path, err := filepath.EvalSymlinks(path)
 	var info os.FileInfo
 	if err == nil {
-		info, err = os.Stat(path) //nolint:gosec // The maintainer explicitly selects this existing output path.
+		info, err = os.Stat(path)
 	}
 	if err != nil {
 		return fmt.Errorf("stat: %w", err)
@@ -112,12 +112,12 @@ func writeAtomic(path string, data []byte) error {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Chmod(tmp.Name(), info.Mode().Perm()) //nolint:gosec // This command creates the sibling temp file.
+		err = os.Chmod(tmp.Name(), info.Mode().Perm())
 	}
 	if err != nil {
 		return fmt.Errorf("prepare temp file: %w", err)
 	}
-	if err = os.Rename(tmp.Name(), path); err != nil { //nolint:gosec // This CLI intentionally replaces the selected output path.
+	if err = os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("replace: %w", err)
 	}
 	return nil
@@ -240,7 +240,7 @@ func loadPackage(dir string) (packageDocs, error) {
 	exampleNames := make(map[string]bool)
 	for _, example := range examples {
 		name := "Example" + example.Name
-		play := playable(example)
+		play := playable(fset, example)
 		if previous, exists := symbols[name]; exists {
 			if !exampleNames[name] || previous.node != nil && play != nil {
 				return packageDocs{}, fmt.Errorf("%w: %s", errAmbiguousSymbol, name)
@@ -473,7 +473,7 @@ func innerComments(decl ast.Decl, commentMap ast.CommentMap) []*ast.CommentGroup
 }
 
 // playable returns the example as a standalone program, or nil when it is not one.
-func playable(example *doc.Example) *ast.File {
+func playable(fset *token.FileSet, example *doc.Example) *ast.File {
 	play := example.Play
 	if play == nil {
 		return nil
@@ -485,19 +485,30 @@ func playable(example *doc.Example) *ast.File {
 		}
 		// go/doc renames the example to main but keeps its doc comment, which names a function the program lacks.
 		for index, decl := range play.Decls {
-			if fn, isFunc := decl.(*ast.FuncDecl); isFunc && fn.Recv == nil && fn.Name.Name == "main" && fn.Doc != nil {
-				play.Comments = slices.DeleteFunc(slices.Clone(play.Comments), func(group *ast.CommentGroup) bool { return group == fn.Doc })
-				renamed := *fn
-				renamed.Doc = nil
-				play.Decls = slices.Clone(play.Decls)
-				play.Decls[index] = &renamed
+			fn, isFunc := decl.(*ast.FuncDecl)
+			if !isFunc || fn.Recv != nil || fn.Name.Name != "main" || fn.Doc == nil {
+				continue
 			}
+			play.Comments = slices.DeleteFunc(slices.Clone(play.Comments), func(group *ast.CommentGroup) bool { return group == fn.Doc })
+			renamed := *fn
+			renamed.Doc = nil
+			play.Decls = slices.Clone(play.Decls)
+			play.Decls[index] = &renamed
 		}
 	}
 	play.Decls = slices.DeleteFunc(slices.Clone(play.Decls), func(decl ast.Decl) bool {
 		gen, ok := decl.(*ast.GenDecl)
 		return ok && gen.Tok == token.IMPORT && len(gen.Specs) == 0
 	})
+	// go/doc skips composite literal keys when it collects imports and declarations,
+	// so a key such as http.MethodGet can leave the program it built without its import.
+	var src bytes.Buffer
+	if err := printer.Fprint(&src, fset, play); err != nil {
+		return nil
+	}
+	if built, err := parser.ParseFile(token.NewFileSet(), "", src.Bytes(), 0); err != nil || !selfContained(built) {
+		return nil
+	}
 	return play
 }
 
