@@ -1,0 +1,43 @@
+name: api-docs
+
+# Fails when a Markdown block generated from Go source is out of date.
+# See .github/actions/api-docs for the generator.
+
+on:
+  workflow_call:
+    inputs:
+      paths:
+        description: Space or newline separated files and directories to search for Markdown pages.
+        required: false
+        type: string
+        default: .
+
+permissions:
+  contents: read
+
+jobs:
+  api-docs:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # the generator from the same commit as this workflow, so pinning the workflow pins the output
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .genapidocs
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          # a repository of nested modules has no root go.sum to key the cache on
+          cache: false
+
+      - uses: ./.genapidocs/.github/actions/api-docs
+        with:
+          paths: ${{ inputs.paths }}

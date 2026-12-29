@@ -28,6 +28,43 @@ Runs `gotestsum` across the Go/test matrix used in `gofiber/fiber` by default.
 - Inputs: `go-versions` JSON array (default `["1.25.x"]`), `platforms` JSON array (default `["ubuntu-latest", "windows-latest", "macos-latest"]`), `working-directory` (default `.`), `package-pattern` (default `./...`), `codecov-flags` (default `unittests`), `codecov-slug` (default `${{ github.repository }}`), `enable-codecov` (default `true`), `enable-repeated` (default `true`).
 - Secrets: optional `codecov-token` when publishing coverage.
 
+### api-docs
+Fails when Markdown generated from Go source is out of date. A page takes signatures, doc comments and tested examples straight from the code; the text around them stays handwritten.
+- Inputs: `paths` (files and directories to search for pages, default `.`).
+
+To document a package, add markers to any Markdown page, each on its own line:
+
+```markdown
+# Retry
+
+<!-- go:doc-package ../../addon/retry -->
+<!-- go:doc-all -->
+
+<!-- go:doc Config Config.MaxRetryCount New ExampleNew_defaults -->
+<!-- /go:doc -->
+```
+
+- `go:doc` lists exported names, `Type.Member` or `Example...` functions. Everything up to `/go:doc` is replaced.
+- `go:doc-package` is the package directory relative to the page, for the blocks below it. A README next to its package does not need it. Nested modules work without further setup.
+- `go:doc-all` (optional) also fails when an exported name of the package is missing on the page. Put it below the heading, or Docusaurus loses the page title.
+- An example is published as a complete program and has to compile as one.
+
+Then call the workflow. Run it for every change to Go or Markdown files:
+
+```yaml
+jobs:
+  api-docs:
+    uses: gofiber/.github/.github/workflows/api-docs.yml@main
+```
+
+To regenerate the pages, run this in the repository, for example as part of `make generate`. It needs only Go and Git:
+
+```sh
+tmp=$(mktemp -d) && git clone -q --depth 1 https://github.com/gofiber/.github "$tmp" && "$tmp/.github/actions/api-docs/run.sh"
+```
+
+The generator comes from the same commit as the workflow, so a caller that pins a SHA also pins the generated text. Its Go version is the `toolchain` line in `.github/actions/api-docs/go.mod`; raising it can change the text in every repository that uses this workflow.
+
 ### markdown-check
 Runs `markdownlint-cli2` against Markdown files.
 - Inputs: `globs` (newline-separated list) and optional `config` path. Defaults match the organization markdown workflow.

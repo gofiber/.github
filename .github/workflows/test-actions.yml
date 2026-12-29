@@ -41,6 +41,22 @@ jobs:
           python3 .github/scripts/test/test_benchmark_publish.py
           python3 .github/scripts/test/test_shard_benchmarks.py
 
+  # the action end to end, on a page that is committed up to date
+  api-docs:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - uses: ./.github/actions/api-docs
+        with:
+          paths: .github/actions/api-docs/testdata/greeting
+
   discover:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15

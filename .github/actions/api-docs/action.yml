@@ -1,0 +1,35 @@
+name: API docs
+description: >
+  Regenerates the go:doc blocks in the repository's Markdown pages and fails when
+  a page no longer matches its Go declarations and examples. Needs a checkout and
+  any Go version that setup-go installs.
+
+inputs:
+  paths:
+    description: Space or newline separated files and directories to search for Markdown pages.
+    required: false
+    default: .
+
+runs:
+  using: composite
+  steps:
+    - name: Regenerate API docs
+      shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+        SCRIPT: ${{ github.action_path }}/run.sh
+        # setup-go exports "local", which stops at a module that needs a newer Go
+        GOTOOLCHAIN: auto
+      run: |
+        set -euo pipefail
+        read -rd '' -a paths <<< "$PATHS" || true
+        "$SCRIPT" "${paths[@]}"
+
+    - name: Check for drift
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! git diff --exit-code; then
+          echo "::error::The generated API docs are out of date. Regenerate them as described in https://github.com/gofiber/.github#api-docs and commit the result."
+          exit 1
+        fi
