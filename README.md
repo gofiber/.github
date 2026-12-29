@@ -63,6 +63,8 @@ To regenerate the pages, run this in the repository, for example as part of `mak
 tmp=$(mktemp -d) && git clone -q --depth 1 https://github.com/gofiber/.github "$tmp" && "$tmp/.github/actions/api-docs/run.sh"
 ```
 
+In a repository with the `/generate` command, a maintainer can then update the pages from a pull request comment. See [`docs/addon/retry.md`](https://github.com/gofiber/fiber/blob/main/docs/addon/retry.md) in `gofiber/fiber` for a complete page.
+
 The generator comes from the same commit as the workflow, so a caller that pins a SHA also pins the generated text. Its Go version is the `toolchain` line in `.github/actions/api-docs/go.mod`; raising it can change the text in every repository that uses this workflow.
 
 ### markdown-check
