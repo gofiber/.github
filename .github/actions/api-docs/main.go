@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"flag" //nolint:depguard // Only the standalone generator entry point parses flags.
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -14,7 +13,7 @@ import (
 	"go/printer"
 	"go/scanner"
 	"go/token"
-	"go/types"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -22,27 +21,25 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 )
 
 var (
-	errOutputRequired    = errors.New("an existing Markdown output file is required")
 	errNoBlocks          = errors.New("no go:doc blocks found")
 	errMalformedBlocks   = errors.New("unbalanced or malformed go:doc blocks")
 	errUnknownSymbol     = errors.New("unknown exported declaration or example")
-	errUnplayableExample = errors.New("example cannot be rendered as a standalone program (it uses another file's declarations, or an import whose package name differs from its path and needs an explicit name)")
+	errUnplayableExample = errors.New("example is not a standalone program")
 	errAmbiguousSymbol   = errors.New("ambiguous declaration or example name")
 	errGeneratedMarker   = errors.New("generated text contains a go:doc marker")
 	errUndocumentedAPI   = errors.New("exported declarations are not documented")
-	errAmbiguousKey      = errors.New("literal key may be a private struct field or a map or array key; name it differently or give the literal an explicit type")
 	fencePattern         = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
-	majorVersion         = regexp.MustCompile(`^v\d+$`)
+	packageMarker        = regexp.MustCompile(`^<!-- go:doc-package (\S+) -->$`)
 	nearMarker           = regexp.MustCompile(`^<!--\s*/?go:doc`)
 )
 
 type packageDocs struct {
 	symbols  map[string]symbolDoc
 	fset     *token.FileSet
+	dir      string
 	required []string
 }
 
@@ -51,45 +48,115 @@ type symbolDoc struct {
 	text        string
 	output      string
 	comments    []*ast.CommentGroup
+	example     bool
 	unordered   bool
 	emptyOutput bool
 	fragment    bool
 }
 
-// main regenerates the current package's marked documentation blocks.
+// generator caches packages, because several pages or blocks can document the same one.
+type generator struct {
+	packages map[string]packageDocs
+}
+
 func main() {
-	output := flag.String("out", "", "existing Markdown file containing go:doc blocks")
-	flag.Parse()
-	if err := generate(".", *output); err != nil {
+	roots := os.Args[1:]
+	if len(roots) == 0 {
+		roots = []string{"."}
+	}
+	if err := run(roots); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-// generate validates all blocks before replacing a documentation file.
-func generate(dir, output string) error {
-	if output == "" {
-		return errOutputRequired
+// run regenerates every page with go:doc blocks below roots and reports all broken pages at once.
+func run(roots []string) error {
+	gen := generator{packages: map[string]packageDocs{}}
+	var failures []error
+	found := false
+	for _, root := range roots {
+		pages, err := findPages(root)
+		if err != nil {
+			return err
+		}
+		for _, page := range pages {
+			documented, err := gen.generate(page)
+			found = found || documented
+			if err != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", page, err))
+			}
+		}
 	}
-	markdown, err := os.ReadFile(output) //nolint:gosec // The maintainer explicitly selects this existing Markdown file.
+	if len(failures) == 0 && !found {
+		// A check that looked at nothing must not pass.
+		return fmt.Errorf("%w below %s", errNoBlocks, strings.Join(roots, ", "))
+	}
+	return errors.Join(failures...)
+}
+
+// findPages lists the Markdown files below root, without the directories the go command ignores as well.
+func findPages(root string) ([]string, error) {
+	var pages []string
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error { //nolint:gosec // The caller names the directories to search.
+		if err != nil {
+			return err
+		}
+		name := entry.Name()
+		if entry.IsDir() {
+			if path != root && (strings.HasPrefix(name, ".") || slices.Contains([]string{"node_modules", "testdata", "vendor"}, name)) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(name, ".md") {
+			pages = append(pages, path)
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("read documentation: %w", err)
+		return nil, fmt.Errorf("walk %s: %w", root, err)
+	}
+	return pages, nil
+}
+
+// generate validates all blocks before replacing a page and reports whether the page has any.
+func (g generator) generate(page string) (bool, error) {
+	markdown, err := os.ReadFile(page) //nolint:gosec // The page was found below a directory the caller named.
+	if err != nil {
+		return false, fmt.Errorf("read documentation: %w", err)
+	}
+	if !bytes.Contains(markdown, []byte("go:doc")) {
+		return false, nil
+	}
+	rendered, err := g.render(markdown, filepath.Dir(page))
+	if err != nil || rendered == nil {
+		return false, err
+	}
+	if bytes.Equal(markdown, rendered) {
+		return true, nil
+	}
+	if err := writeAtomic(page, rendered); err != nil {
+		return true, fmt.Errorf("write documentation: %w", err)
+	}
+	return true, nil
+}
+
+// load returns the package in dir, from the cache when another block already used it.
+func (g generator) load(dir string) (packageDocs, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return packageDocs{}, fmt.Errorf("package directory: %w", err)
+	}
+	if docs, ok := g.packages[dir]; ok {
+		return docs, nil
 	}
 	docs, err := loadPackage(dir)
 	if err != nil {
-		return err
+		return packageDocs{}, err
 	}
-	rendered, err := render(markdown, docs)
-	if err != nil {
-		return err
-	}
-	if bytes.Equal(markdown, rendered) {
-		return nil
-	}
-	if err := writeAtomic(output, rendered); err != nil {
-		return fmt.Errorf("write documentation: %w", err)
-	}
-	return nil
+	g.packages[dir] = docs
+	return docs, nil
 }
 
 // writeAtomic replaces path via a sibling temp file so an interrupted write never truncates the page.
@@ -132,12 +199,13 @@ func loadPackage(dir string) (packageDocs, error) {
 	cmd.Dir = dir
 	// go list only selects files, so cgo needs no C compiler here.
 	// GOENV=off keeps `go env -w` values from refilling the emptied GOFLAGS and GOEXPERIMENT, which pick build tags.
-	cmd.Env = append(os.Environ(), "GOENV=off", "GOFLAGS=", "GOEXPERIMENT=", "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=1")
+	// GOWORK=off lists a nested module that the workspace leaves out.
+	cmd.Env = append(os.Environ(), "GOENV=off", "GOWORK=off", "GOFLAGS=", "GOEXPERIMENT=", "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=1")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	if err != nil {
-		return packageDocs{}, fmt.Errorf("go list: %s: %w", stderr.String(), err)
+		return packageDocs{}, fmt.Errorf("go list in %s: %s: %w", dir, strings.TrimSpace(stderr.String()), err)
 	}
 	var info build.Package
 	if err = json.Unmarshal(output, &info); err != nil {
@@ -162,10 +230,7 @@ func loadPackage(dir string) (packageDocs, error) {
 		sources = append(sources, file)
 		maps.Copy(commentMap, ast.NewCommentMap(fset, file, file.Comments))
 	}
-	shielded, err := shieldEntryKeys(fset, sources)
-	if err != nil {
-		return packageDocs{}, err
-	}
+	shielded := shieldEntryKeys(sources)
 	examples := doc.Examples(tests...)
 	pkg, err := doc.NewFromFiles(fset, files, info.ImportPath)
 	if err != nil {
@@ -241,7 +306,7 @@ func loadPackage(dir string) (packageDocs, error) {
 	exampleNames := make(map[string]bool)
 	for _, example := range examples {
 		name := "Example" + example.Name
-		play := playable(fset, example)
+		play := program(example)
 		if previous, exists := symbols[name]; exists {
 			if !exampleNames[name] || previous.node != nil && play != nil {
 				return packageDocs{}, fmt.Errorf("%w: %s", errAmbiguousSymbol, name)
@@ -252,210 +317,50 @@ func loadPackage(dir string) (packageDocs, error) {
 		}
 		exampleNames[name] = true
 		// The example's doc comment names a test function the program does not contain, so it is not published.
-		symbol := symbolDoc{output: example.Output, unordered: example.Unordered, emptyOutput: example.EmptyOutput}
+		symbol := symbolDoc{example: true, output: example.Output, unordered: example.Unordered, emptyOutput: example.EmptyOutput}
 		if play != nil {
 			symbol.node = play
 		}
 		symbols[name] = symbol
 	}
-	return packageDocs{symbols: symbols, fset: fset, required: required}, nil
+	return packageDocs{symbols: symbols, fset: fset, dir: dir, required: required}, nil
 }
 
-// typeScope binds a generic type's parameters to the arguments it was instantiated with.
-type typeScope map[string]boundType
-
-// boundType is a type argument and the scope it was written in.
-type boundType struct {
-	typ ast.Expr
-	env typeScope
-}
-
-// shieldEntryKeys wraps the unexported keys of map and array literals in parentheses and returns wrapper to key.
-// go/doc drops every element keyed by an unexported identifier, but only struct fields are private;
-// a map or array entry keyed by a private or predeclared constant such as true is part of the value.
-func shieldEntryKeys(fset *token.FileSet, files []*ast.File) (map[ast.Expr]ast.Expr, error) {
-	typeDecls := map[string]*ast.TypeSpec{}
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			if decl, ok := decl.(*ast.GenDecl); ok {
-				for _, spec := range decl.Specs {
-					if spec, ok := spec.(*ast.TypeSpec); ok {
-						typeDecls[spec.Name.Name] = spec
-					}
-				}
-			}
-		}
-	}
-	// collection resolves a literal type to its map or array type, with the type arguments bound in it;
-	// nil means a struct or unknown type.
-	collection := func(typ ast.Expr, env typeScope) (ast.Expr, typeScope) {
-		seen := map[*ast.TypeSpec]bool{} // a cyclic type declaration cannot loop forever
-		for {
-			var args []ast.Expr
-			switch t := typ.(type) {
-			case *ast.StarExpr:
-				typ = t.X
-				continue
-			case *ast.ParenExpr:
-				typ = t.X
-				continue
-			case *ast.IndexExpr:
-				typ, args = t.X, []ast.Expr{t.Index}
-			case *ast.IndexListExpr:
-				typ, args = t.X, t.Indices
-			case *ast.MapType, *ast.ArrayType:
-				return t, env
-			case *ast.SelectorExpr:
-				return t, env // another package's struct cannot be keyed by this package's identifiers
-			}
-			name, ok := typ.(*ast.Ident)
-			if !ok {
-				if _, foreign := typ.(*ast.SelectorExpr); foreign && args != nil {
-					return &ast.IndexListExpr{X: typ, Indices: args}, env // its elements may be this package's type arguments
-				}
-				if args != nil {
-					continue
-				}
-				return nil, nil
-			}
-			if bound, ok := env[name.Name]; ok && args == nil {
-				typ, env = bound.typ, bound.env
-				continue
-			}
-			spec := typeDecls[name.Name]
-			if spec == nil || seen[spec] {
-				return nil, nil
-			}
-			seen[spec] = true
-			inner := typeScope{}
-			if spec.TypeParams != nil {
-				i := 0
-				for _, param := range spec.TypeParams.List {
-					for _, paramName := range param.Names {
-						if i < len(args) {
-							inner[paramName.Name] = boundType{typ: args[i], env: env}
-						}
-						i++
-					}
-				}
-			}
-			typ, env = spec.Type, inner
-		}
-	}
-	// fieldNames over-approximates the struct field names the type arguments could reach, local types included.
-	fieldNames := func(args []ast.Expr, env typeScope) map[string]bool {
-		names := map[string]bool{}
-		seen := map[ast.Node]bool{} // a cyclic type declaration cannot loop forever
-		var walk func(node ast.Node, env typeScope)
-		walk = func(node ast.Node, env typeScope) {
-			ast.Inspect(node, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.Field:
-					for _, name := range n.Names {
-						names[name.Name] = true
-					}
-					if len(n.Names) == 0 { // an embedded field is named after its type: T, *T, pkg.T or T[A]
-						typ := n.Type
-						if star, ok := typ.(*ast.StarExpr); ok {
-							typ = star.X
-						}
-						switch t := typ.(type) {
-						case *ast.IndexExpr:
-							typ = t.X
-						case *ast.IndexListExpr:
-							typ = t.X
-						}
-						if sel, ok := typ.(*ast.SelectorExpr); ok {
-							typ = sel.Sel
-						}
-						if ident, ok := typ.(*ast.Ident); ok {
-							names[ident.Name] = true
-						}
-					}
-				case *ast.Ident:
-					if bound, ok := env[n.Name]; ok && !seen[bound.typ] {
-						seen[bound.typ] = true
-						walk(bound.typ, bound.env)
-					} else if spec := typeDecls[n.Name]; spec != nil && !seen[spec] {
-						seen[spec] = true
-						walk(spec.Type, nil)
-					}
-				}
-				return true
-			})
-		}
-		for _, arg := range args {
-			walk(arg, env)
-		}
-		return names
-	}
-	shielded := map[ast.Expr]ast.Expr{}
-	var ambiguous error
-	var visit func(lit *ast.CompositeLit, typ ast.Expr, env typeScope)
-	visit = func(lit *ast.CompositeLit, typ ast.Expr, env typeScope) {
-		if lit.Type != nil {
-			typ, env = lit.Type, nil
-		}
-		typ, env = collection(typ, env)
-		var keyType, elemType ast.Expr
-		var fields map[string]bool
-		switch t := typ.(type) {
-		case *ast.MapType:
-			keyType, elemType = t.Key, t.Value
-		case *ast.ArrayType:
-			elemType = t.Elt
-		case *ast.SelectorExpr:
-			keyType, elemType = t, t // another package's non-generic type nests only its own or predeclared types
-		case *ast.IndexListExpr:
-			// Another package's generic type nests unknown types: its hidden body may hold a map or array,
-			// so a key that may be a type argument's field is ambiguous without type checking.
-			keyType, elemType = t, t
-			fields = fieldNames(t.Indices, env)
-		}
-		for _, elt := range lit.Elts {
-			if pair, ok := elt.(*ast.KeyValueExpr); ok {
-				// go/doc keeps exported keys either way, so only an unexported one can be wrongly dropped.
-				if key, ok := pair.Key.(*ast.Ident); ok && fields[key.Name] && !ast.IsExported(key.Name) && ambiguous == nil {
-					ambiguous = fmt.Errorf("%w: %s: %s", errAmbiguousKey, fset.Position(key.Pos()), key.Name)
-				}
-				if key, ok := pair.Key.(*ast.Ident); ok && typ != nil && !ast.IsExported(key.Name) && !fields[key.Name] {
-					pair.Key = &ast.ParenExpr{Lparen: key.Pos(), X: key, Rparen: key.End()}
-					shielded[pair.Key] = key
-				}
-				if key, ok := pair.Key.(*ast.CompositeLit); ok {
-					visit(key, keyType, env)
-				}
-				elt = pair.Value
-			}
-			if value, ok := elt.(*ast.CompositeLit); ok {
-				visit(value, elemType, env)
-			}
-		}
-	}
-	// Only exported package-level values are published; go/doc drops function bodies and unexported values.
+// shieldEntryKeys parenthesizes literal keys that name a constant or variable and returns wrapper to key.
+// go/doc drops every element with an unexported key as a private field, but such a key belongs to a map or array.
+// A private field that shares its name with a package-level value is published too; telling them apart needs type checking.
+func shieldEntryKeys(files []*ast.File) map[ast.Expr]ast.Expr {
+	values := map[string]bool{"true": true, "false": true}
+	var decls []*ast.GenDecl
 	for _, file := range files {
 		for _, decl := range file.Decls {
 			gen, ok := decl.(*ast.GenDecl)
 			if !ok || gen.Tok != token.VAR && gen.Tok != token.CONST {
 				continue
 			}
+			decls = append(decls, gen)
 			for _, spec := range gen.Specs {
-				spec, ok := spec.(*ast.ValueSpec)
-				if !ok || !slices.ContainsFunc(spec.Names, (*ast.Ident).IsExported) {
-					continue
-				}
-				for _, value := range spec.Values {
-					ast.Inspect(value, func(n ast.Node) bool {
-						if lit, ok := n.(*ast.CompositeLit); ok {
-							visit(lit, nil, nil) // descending further is harmless: a shielded key is no longer an identifier
-						}
-						return true
-					})
+				if spec, ok := spec.(*ast.ValueSpec); ok {
+					for _, name := range spec.Names {
+						values[name.Name] = true
+					}
 				}
 			}
 		}
 	}
-	return shielded, ambiguous
+	shielded := map[ast.Expr]ast.Expr{}
+	for _, decl := range decls {
+		ast.Inspect(decl, func(n ast.Node) bool {
+			if pair, ok := n.(*ast.KeyValueExpr); ok {
+				if key, ok := pair.Key.(*ast.Ident); ok && values[key.Name] {
+					pair.Key = &ast.ParenExpr{Lparen: key.Pos(), X: key, Rparen: key.End()}
+					shielded[pair.Key] = key
+				}
+			}
+			return true
+		})
+	}
+	return shielded
 }
 
 // innerComments returns the comments go/doc's filtered declaration still reaches, minus its doc comment.
@@ -473,18 +378,14 @@ func innerComments(decl ast.Decl, commentMap ast.CommentMap) []*ast.CommentGroup
 	return groups
 }
 
-// playable returns the example as a standalone program, or nil when it is not one.
-func playable(fset *token.FileSet, example *doc.Example) *ast.File {
+// program returns the example as go/doc's standalone program, or nil when go/doc cannot build one.
+func program(example *doc.Example) *ast.File {
 	play := example.Play
 	if play == nil {
 		return nil
 	}
-	// go/doc checks single-function examples itself but trusts whole-file examples blindly.
-	if file, ok := example.Code.(*ast.File); ok {
-		if !selfContained(file) {
-			return nil
-		}
-		// go/doc renames the example to main but keeps its doc comment, which names a function the program lacks.
+	// go/doc renames a whole-file example to main but keeps its doc comment, which names a function the program lacks.
+	if _, whole := example.Code.(*ast.File); whole {
 		for index, decl := range play.Decls {
 			fn, isFunc := decl.(*ast.FuncDecl)
 			if !isFunc || fn.Recv != nil || fn.Name.Name != "main" || fn.Doc == nil {
@@ -501,85 +402,33 @@ func playable(fset *token.FileSet, example *doc.Example) *ast.File {
 		gen, ok := decl.(*ast.GenDecl)
 		return ok && gen.Tok == token.IMPORT && len(gen.Specs) == 0
 	})
-	// go/doc skips composite literal keys when it collects imports and declarations,
-	// so a key such as http.MethodGet can leave the program it built without its import.
-	var src bytes.Buffer
-	if err := printer.Fprint(&src, fset, play); err != nil {
-		return nil
-	}
-	if built, err := parser.ParseFile(token.NewFileSet(), "", src.Bytes(), 0); err != nil || !selfContained(built) {
-		return nil
-	}
 	return play
 }
 
-// selfContained reports whether every identifier the file leaves unresolved is a builtin or an import.
-func selfContained(file *ast.File) bool {
-	unresolved := make(map[*ast.Ident]bool, len(file.Unresolved))
-	for _, ident := range file.Unresolved {
-		unresolved[ident] = types.Universe.Lookup(ident.Name) == nil
+// compile builds a program as a package below dir, so it sees that module's requirements and internal packages.
+// go/doc misses some declarations and imports an example needs, and only the compiler finds all of them.
+func compile(dir string, source []byte) error {
+	tmp, err := os.MkdirTemp("", "genapidocs-*")
+	if err != nil {
+		return fmt.Errorf("create temp directory: %w", err)
 	}
-	imports := map[string]bool{}
-	dot := false
-	for _, spec := range file.Imports {
-		importPath := strings.Trim(spec.Path.Value, "\"`") // The parser already rejected malformed paths.
-		// shortcut: like go/doc, assume an unrenamed import's name is its last non-version path element; validate by compiling if a package breaks that.
-		name := filepath.Base(importPath)
-		if dir := filepath.Dir(importPath); majorVersion.MatchString(name) && dir != "." {
-			name = filepath.Base(dir)
-		}
-		// Since Go 1.26, go/doc drops a "go-" prefix and cuts at the first non-identifier rune (go-redis -> redis, sentry-go -> sentry).
-		name = strings.TrimPrefix(name, "go-")
-		if end := strings.IndexFunc(name, func(r rune) bool { return r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) }); end >= 0 {
-			name = name[:end]
-		}
-		if spec.Name != nil {
-			name = spec.Name.Name
-		}
-		if name == "." {
-			dot = true // A dot import can only supply exported names, so lowercase ones stay unresolved.
-			continue
-		}
-		imports[name] = true
+	defer os.RemoveAll(tmp) //nolint:errcheck // Best-effort cleanup.
+	file := filepath.Join(tmp, "main.go")
+	const name = "genapidocs_example"
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {filepath.Join(dir, name, "main.go"): file}})
+	if err != nil {
+		return fmt.Errorf("encode overlay: %w", err)
 	}
-	ast.Inspect(file, func(n ast.Node) bool {
-		if sel, ok := n.(*ast.SelectorExpr); ok {
-			if ident, ok := sel.X.(*ast.Ident); ok && imports[ident.Name] {
-				delete(unresolved, ident)
-			}
-		}
-		// The parser never reports composite literal keys as unresolved (go.dev/issue/45160),
-		// so a map, slice or array key naming another file's declaration has to be found here.
-		// shortcut: only literals that spell out their type are checked; compile the program if named or elided types hide one.
-		if lit, ok := n.(*ast.CompositeLit); ok && keyed(lit.Type) {
-			for _, elt := range lit.Elts {
-				kv, ok := elt.(*ast.KeyValueExpr)
-				if !ok {
-					continue
-				}
-				if ident, ok := kv.Key.(*ast.Ident); ok && ident.Obj == nil && file.Scope.Lookup(ident.Name) == nil && types.Universe.Lookup(ident.Name) == nil {
-					unresolved[ident] = true
-				}
-			}
-		}
-		return true
-	})
-	for ident, foreign := range unresolved {
-		if foreign && (!dot || !ident.IsExported()) {
-			return false
-		}
+	config := filepath.Join(tmp, "overlay.json")
+	if err := errors.Join(os.WriteFile(file, source, 0o600), os.WriteFile(config, overlay, 0o600)); err != nil {
+		return fmt.Errorf("write program: %w", err)
 	}
-	return true
-}
-
-// keyed reports whether a composite literal of this type takes values, not field names, as keys.
-func keyed(typ ast.Expr) bool {
-	switch typ.(type) {
-	case *ast.MapType, *ast.ArrayType:
-		return true
-	default:
-		return false
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-overlay", config, "-o", os.DevNull, "./"+name) //nolint:gosec // Builds only, with a fixed package name.
+	cmd.Dir = dir
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", errUnplayableExample, bytes.TrimSpace(output))
 	}
+	return nil
 }
 
 // codeIndented reports whether a line opens with CommonMark's four columns of indentation, counting tab stops.
@@ -602,7 +451,8 @@ func codeIndented(line string) bool {
 }
 
 // render replaces whole-line markers outside code fences and preserves the file's line endings.
-func render(markdown []byte, docs packageDocs) ([]byte, error) {
+// It returns nil for a page without markers. Blocks document the package in dir until a go:doc-package marker.
+func (g generator) render(markdown []byte, dir string) ([]byte, error) {
 	newline := "\n"
 	if first := bytes.IndexByte(markdown, '\n'); first > 0 && markdown[first-1] == '\r' {
 		newline = "\r\n"
@@ -610,8 +460,11 @@ func render(markdown []byte, docs packageDocs) ([]byte, error) {
 	var result bytes.Buffer
 	var names []string
 	var fence string
-	blocks := 0
+	blocks, opened := 0, 0
+	marked := false
 	checkAll := false
+	packageDir := dir
+	used := map[string]packageDocs{}
 	selected := map[ast.Node]bool{}
 	for index, line := range strings.SplitAfter(string(markdown), "\n") {
 		content := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
@@ -650,6 +503,7 @@ func render(markdown []byte, docs packageDocs) ([]byte, error) {
 			if len(names) == 0 {
 				return nil, fmt.Errorf("%w at line %d", errMalformedBlocks, index+1)
 			}
+			opened = index + 1
 			fmt.Fprint(&result, line)
 			continue
 		}
@@ -657,9 +511,14 @@ func render(markdown []byte, docs packageDocs) ([]byte, error) {
 			if names == nil {
 				return nil, fmt.Errorf("%w at line %d", errMalformedBlocks, index+1)
 			}
+			docs, err := g.load(packageDir)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", opened, err)
+			}
+			used[docs.dir] = docs
 			body, err := renderSymbols(names, docs, selected)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("line %d: %w", opened, err)
 			}
 			result.Write(bytes.ReplaceAll(body, []byte("\n"), []byte(newline)))
 			fmt.Fprint(&result, newline, line)
@@ -670,8 +529,11 @@ func render(markdown []byte, docs packageDocs) ([]byte, error) {
 		if names != nil {
 			continue
 		}
-		if content == "<!-- go:doc-all -->" {
-			checkAll = true
+		if match := packageMarker.FindStringSubmatch(content); match != nil {
+			packageDir = filepath.Join(dir, filepath.FromSlash(match[1]))
+			marked = true
+		} else if content == "<!-- go:doc-all -->" {
+			checkAll, marked = true, true
 		} else if nearMarker.MatchString(content) {
 			// A misspelled marker would otherwise read as prose and leave its block stale.
 			return nil, fmt.Errorf("%w at line %d", errMalformedBlocks, index+1)
@@ -679,22 +541,28 @@ func render(markdown []byte, docs packageDocs) ([]byte, error) {
 		fmt.Fprint(&result, line)
 	}
 	if names != nil {
-		return nil, fmt.Errorf("%w: missing closing marker", errMalformedBlocks)
+		return nil, fmt.Errorf("%w: missing closing marker for line %d", errMalformedBlocks, opened)
 	}
 	if fence != "" {
 		// An open fence would silently hide every marker below it.
 		return nil, fmt.Errorf("%w: unclosed code fence", errMalformedBlocks)
 	}
 	if blocks == 0 {
-		return nil, errNoBlocks
+		if marked {
+			return nil, errNoBlocks
+		}
+		return nil, nil
 	}
 	if checkAll {
 		var missing []string
-		for _, name := range docs.required {
-			if !selected[docs.symbols[name].node] {
-				missing = append(missing, name)
+		for _, docs := range used {
+			for _, name := range docs.required {
+				if !selected[docs.symbols[name].node] {
+					missing = append(missing, name)
+				}
 			}
 		}
+		slices.Sort(missing)
 		if len(missing) > 0 {
 			return nil, fmt.Errorf("%w: %s", errUndocumentedAPI, strings.Join(missing, ", "))
 		}
@@ -712,7 +580,7 @@ func renderSymbols(names []string, docs packageDocs, selected map[ast.Node]bool)
 			return nil, fmt.Errorf("%w: %s", errUnknownSymbol, name)
 		}
 		if symbol.node == nil {
-			return nil, fmt.Errorf("%w: %s", errUnplayableExample, name)
+			return nil, fmt.Errorf("%w: %s uses declarations from outside the example", errUnplayableExample, name)
 		}
 		if seen[symbol.node] {
 			continue
@@ -734,6 +602,11 @@ func renderSymbols(names []string, docs packageDocs, selected map[ast.Node]bool)
 			// Drop the wrapper's braces and one indent level from every line, not only the first.
 			printed = printed[bytes.IndexByte(printed, '{')+1 : bytes.LastIndexByte(printed, '}')]
 			printed = bytes.TrimSpace(dedent(printed))
+		}
+		if symbol.example {
+			if err := compile(docs.dir, printed); err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
 		}
 		goFence := codeFence(append([]byte(symbol.text), printed...))
 		fmt.Fprintln(&code)

@@ -1,3 +1,9 @@
 self-hosted-runner:
   labels:
     - blacksmith-*
+
+paths:
+  .github/workflows/api-docs.yml:
+    ignore:
+      # GitHub documents both properties, actionlint 1.7.12 does not know them yet
+      - 'property "workflow_(repository|sha)" is not defined'

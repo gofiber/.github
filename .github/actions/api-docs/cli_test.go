@@ -62,7 +62,7 @@ func TestCLI(t *testing.T) {
 		fail   bool
 	}{
 		{name: "success"},
-		{name: "go list", fail: true, want: "go list: fake go list failure"},
+		{name: "go list", fail: true, want: "fake go list failure"},
 		{name: "decode", json: "not JSON", want: "decode go list:"},
 		{name: "parse", file: "broken.go", source: "package sample\nvar invalid = )", want: "parse broken.go:"},
 		{name: "extract", file: "source.txt", source: "package sample", want: "extract package documentation:"},
@@ -73,7 +73,7 @@ func TestCLI(t *testing.T) {
 			dir := fixture(t)
 			path := filepath.Join(dir, "docs.md")
 			require.NoError(t, os.WriteFile(path, []byte("<!-- go:doc Config -->\nstale\n<!-- /go:doc -->\n"), 0o600))
-			cmd := exec.Command(executable, "-out", path)
+			cmd := exec.Command(executable, path)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "GENAPIDOCS_CLI_TEST=1")
 			// A fake go keeps failures independent of any go.mod or go.work above the temp dir.
@@ -111,8 +111,8 @@ func TestCLI(t *testing.T) {
 func TestRenderErrors(t *testing.T) {
 	t.Parallel()
 	docs := packageDocs{fset: token.NewFileSet(), symbols: map[string]symbolDoc{"Unsupported": {node: &ast.Comment{Text: "// unsupported"}}}}
-	_, err := render([]byte("<!-- go:doc Missing -->\nold\n<!-- /go:doc -->\n<!-- go:doc Unsupported -->\nold\n<!-- /go:doc -->"), docs)
+	_, err := renderDocs([]byte("<!-- go:doc Missing -->\nold\n<!-- /go:doc -->\n<!-- go:doc Unsupported -->\nold\n<!-- /go:doc -->"), docs)
 	require.ErrorIs(t, err, errUnknownSymbol)
-	_, err = render([]byte("<!-- go:doc Unsupported -->\nold\n<!-- /go:doc -->"), docs)
+	_, err = renderDocs([]byte("<!-- go:doc Unsupported -->\nold\n<!-- /go:doc -->"), docs)
 	require.ErrorContains(t, err, "format Unsupported: go/printer: unsupported node type")
 }
